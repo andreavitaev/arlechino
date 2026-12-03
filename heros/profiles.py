@@ -124,17 +124,24 @@ def get_profile(user_id):
         return Profile()
 
     race_key, class_key = row
-    return Profile(*heros.profile_keys({"race_key": race_key, "class_key": class_key}))
+    return Profile(*heros.profile_keys({"id": user_id, "race_key": race_key, "class_key": class_key}))
 
 def _save_choice(user_id, page, key):
     column = {"rasa": "race_key", "class": "class_key"}[page]
-
     with closing(sqlite3.connect(DB_PATH, timeout=15)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT race_key, class_key FROM opponent_profiles WHERE user_id=?", (user_id,)).fetchone()
+        race, kind = row or (heros.DEFAULT_RACE, heros.DEFAULT_CLASS)
+        race = key if page == "rasa" else race
+        kind = key if page == "class" else kind
+        if not heros.kitsune_choice_allowed(user_id, race, kind):
+            return False
         db.execute(f"""
             INSERT INTO opponent_profiles (user_id, {column})
             VALUES (?, ?)
             ON CONFLICT(user_id) DO UPDATE SET {column} = excluded.{column}
         """, (user_id, key))
+    return True
 
 # ==================== СТАТИСТИКА ГЕРОЕВ ====================
 def record_duel_stats(db, game_id, game):
@@ -171,7 +178,7 @@ def duel_statistics(user_id):
     return counts
 
 
-def statistics_blocks(user, characters):
+def statistics_blocks(user, characters, *, selected=None):
     def section(label, counts):
         win, loss, draw = (counts.get(key, 0) for key in ("win", "loss", "draw"))
         decided = win + loss
@@ -183,31 +190,33 @@ def statistics_blocks(user, characters):
         lines.append(f"Победы / поражения: {ratio}")
         return "\n".join(lines)
 
-    counts = duel_statistics(user.id)
     identity = get_profile(user.id)
     emoji = heros.player_emoji({"race_key": identity.race_key, "class_key": identity.class_key})
-    blocks = [f"<b>Статистика героя</b>\n{emoji} {escape(display_name(user))}",
-              section("⚔️ Дуэли — битвы", counts["fight"]),
-              section("🎲 Дуэли — проверки", counts["check"])]
-    # Персонажи имеют собственные постоянные таблицы, не зависящие от истории.
+    blocks = [f"<b>Статистика героя</b>\n{emoji} {escape(display_name(user))}"]
+    if selected is not None:
+        name, values = selected
+        blocks.append(f"<b>{escape(name)}</b>")
+        if values is None:
+            blocks.append("Статистика персонажа недоступна.")
+        else:
+            blocks.extend((section("⚔️ Битвы", values["fight"]), section("🎲 Проверки", values["check"])))
+        return blocks
+    counts = duel_statistics(user.id)
+    blocks.extend((section("⚔️ Дуэли — битвы", counts["fight"]),
+                   section("🎲 Дуэли — проверки", counts["check"])))
     for kind, heading in (("fight", "⚔️ Битвы с персонажами"), ("check", "🎲 Проверки с персонажами")):
         totals = {"win": 0, "loss": 0, "draw": 0}
-        rows = []
-        unavailable = []
-        for name, values in characters:
+        available = False
+        unavailable = False
+        for _, values in characters:
             if values is None:
-                unavailable.append(escape(name))
+                unavailable = True
                 continue
-            value = values[kind]
+            available = True
             for outcome in totals:
-                totals[outcome] += value.get(outcome, 0)
-            rows.append(section(name, value))
-        blocks.append(section(heading, totals) + ("\n<i>Только доступные данные.</i>" if unavailable else ""))
-        blocks.extend(rows)
-        if unavailable:
-            blocks.append("<i>Статистика недоступна: " + ", ".join(unavailable) + "</i>")
-        if not characters:
-            blocks.append("<i>Нет подключённых персонажей.</i>")
+                totals[outcome] += values[kind].get(outcome, 0)
+        blocks.append(section(heading, totals) + ("\n<i>Только доступные данные.</i>" if unavailable else "")
+                      if available else f"<b>{heading}</b>\n<i>Нет доступных данных.</i>")
     return blocks
 
 
@@ -344,7 +353,7 @@ def _show_support_menu(profile):
     keyboard.row(_button("❰ К способностям", "abilities"))
     return text, keyboard, section.get("images", ())
 
-def _show_choices(profile, page):
+def _show_choices(profile, page, user_id=None):
     race_page = page == "rasa"
     title = "Выбери расу" if race_page else "Выбери класс"
     section, options = OPTIONS[page]
@@ -371,7 +380,9 @@ def _show_choices(profile, page):
         if race_page:
             button_label = f"{heros.category_emoji(key)} {button_label}"
 
-        buttons.append(_button(button_label, page, key))
+        if heros.kitsune_choice_allowed(user_id, key if race_page else profile.race_key,
+                                      profile.class_key if race_page else key):
+            buttons.append(_button(button_label, page, key))
 
     if buttons:
         keyboard.add(*buttons)
@@ -390,7 +401,7 @@ def register(bot, show_page, answer_callback, active_hero=None, *, refresh_resou
         if page == "me":
             text, keyboard = _show_profile(profile, user, active)
         elif page in OPTIONS:
-            text, keyboard = _show_choices(profile, page)
+            text, keyboard = _show_choices(profile, page, user.id)
         elif page == "help":
             text, keyboard, images = _show_support_menu(profile)
         elif page.startswith("help_"):
@@ -456,7 +467,9 @@ def register(bot, show_page, answer_callback, active_hero=None, *, refresh_resou
 
         notice = None
         if choice:
-            _save_choice(message.chat.id, page, choice[0])
+            if not _save_choice(message.chat.id, page, choice[0]):
+                answer_callback(call.id, "Кицуне доступна только владельцу бота.", show_alert=True)
+                return
             notice = "Выбор сохранён."
 
         if not answer_callback(call.id, notice):

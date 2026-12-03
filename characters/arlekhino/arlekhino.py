@@ -488,6 +488,7 @@ def show_about_menu(chat_id, message_id=None, current_media=False):
         return
 
     keyboard = about_keyboard(categories)
+    keyboard.add(types.InlineKeyboardButton("❰ К персонажам", callback_data="common_about:menu"))
     return ui.show_about_page(
         chat_id, message_id, text, keyboard, current_media=current_media
     )
@@ -581,13 +582,6 @@ def show_about_category(chat_id, message_id, category, parents=(), current_media
         chat_id, message_id, text, keyboard, category["images"],
         current_media=current_media
     )
-
-# ==================== ЛИЧНЫЕ КОМАНДЫ ПЕРСОНАЖА ====================
-def command_about(message):
-    if message.chat.type != "private":
-        return
-
-    show_about_menu(message.chat.id)
 
 # ==================== ПРОФИЛИ ГЕРОЕВ ====================
 def active_hero(user_id):
@@ -2360,7 +2354,7 @@ def capture_skill_message(message):
             else ("skill:apply:",)
         )
 
-        for row in markup.inline_keyboard:
+        for row in (markup.inline_keyboard if hasattr(markup, "inline_keyboard") else markup.keyboard):
             for button in row:
                 data = getattr(button, "callback_data", "") or ""
 
@@ -4480,8 +4474,10 @@ def finish_fight_turn(game):
 
                 result = "инициатива проиграна"
 
+        if not target.get("skip_comparison"):
+            hero_combat.crystal_gain(player, target["report"], lost=gap > 0, defending=target.get("elemental_defense", False))
         if gap >= 0 and not target.get("skip_comparison"):
-            hero_combat.kitsune_failed_attack(player, target.get("hero_action"), target["report"])
+            hero_combat.kitsune_failed_attack(player, target.get("hero_action"), target["report"], turn["number"])
         if "герой пал до своего действия" != target.get("result"):
             run_fight_hooks(
                 modules, "on_player_end", ctx, player, target

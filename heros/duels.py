@@ -905,8 +905,6 @@ def _choices(game, player):
     race, kind = heros.profile_keys(player)
     number = game['round_number']
     choices = []
-    if heros.is_elemental(player) and player["mana"] == 0:
-        return choices
     for action in heros.available_actions(kind, player):
         if action.key == 'basic' or action.cost > player['mana']:
             continue
@@ -1035,7 +1033,7 @@ def capture_skill_message(message):
     markup = getattr(message, 'reply_markup', None)
     if user is None or not via or via.id != _bot_id or not markup:
         return
-    for row in markup.inline_keyboard:
+    for row in (markup.inline_keyboard if hasattr(markup, "inline_keyboard") else markup.keyboard):
         for button in row:
             data = getattr(button, 'callback_data', '') or ''
             if not data.startswith('duel:skill:'):
@@ -1298,10 +1296,10 @@ def _resolve_fight(game):
         if action and item['mode'] == 'oni' and action.key == 'veil':
             item = {**item, 'mode': 'veil', 'title': heros.attack_marker(p, action) + heros.action_title('assassin', action, p)}
         cost = action.cost if action else 0
-        if cost > p['mana']:
+        if cost > p['mana'] or (action is None and item['kind'] in ('attack', 'heal') and item['mode'] != 'basic'):
             item = {'mode': 'defense', 'kind': 'support', 'title': 'Защита'}
             action, cost = None, 0
-        elemental_defense = heros.is_elemental(p) and p['mana'] == 0
+        elemental_defense = heros.is_elemental(p) and p['mana'] == 0 and item['mode'] in ('basic', 'defense')
         if elemental_defense:
             item = {'mode': 'defense', 'kind': 'support', 'title': '💠 Защита'}
             action, cost = None, 0
@@ -1407,8 +1405,9 @@ def _resolve_fight(game):
     for p, enemy in (pair, pair[::-1]):
         uid = p['id']
         rec = records[uid]
+        heros.crystal_gain(p, rec['report'], lost=totals[uid] < totals[enemy['id']], defending=rec['elemental_defense'])
         if rec['item']['kind'] == 'attack' and (totals[uid] <= totals[enemy['id']] or rec.get('dodged')):
-            heros.kitsune_failed_attack(p, rec['action'], rec['report'])
+            heros.kitsune_failed_attack(p, rec['action'], rec['report'], number)
         if rec['item']['kind'] != 'attack' and p['hp'] > 0:
             gap = totals[uid] - totals[enemy['id']]
             _apply_support(game, p, rec['item'], gap > 0, raw[uid], gap, rec['report'])
@@ -1476,8 +1475,10 @@ def _resolve_fight(game):
                 if healed or mana: effects.append(f'{escape(heros.skill_title("wandering_light"))}: +{healed} HP, +{mana} маны')
             # Существующая расовая регенерация и талант поглощения.
             heros.on_player_end(ctx, p, {'report': report, 'blocked': blocked, 'elemental_defense': bool(rec and rec.get('elemental_defense'))})
+            heros.crystal_turn_end(p, report, blocked=blocked)
             if heros.profile_keys(p)[0] == 'slime' and p['mana'] == 0 and p['hp'] > 1:
                 loss = min(p['hp']-1, heros.scale(p['max_hp'], 10)); heros.lose_hp(p, loss); report['oom_damage'] = loss
+        report.update(ctx.get('crystal_reports', {}).get(uid, {}))
         heros.kitsune_turn_end(p, number, report, blocked=blocked)
         report.update(ctx.get('kitsune_reports', {}).get(uid, {}))
         heros.samurai_debt_tick(p, debt_before[uid], report)

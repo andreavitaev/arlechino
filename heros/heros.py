@@ -122,9 +122,11 @@ EFFECT = {
 DESCRIPTIONS_PATH = Path(__file__).resolve().parent / "db" / "descriptions.txt"
 _catalog_parser = None
 _catalog_reader = None
+OWNER_ID = None
 
-def configure_catalog(parser, reader):
-    global _catalog_parser, _catalog_reader
+def configure_catalog(parser, reader, owner_id=None):
+    global _catalog_parser, _catalog_reader, OWNER_ID
+    OWNER_ID = owner_id
     _catalog_parser, _catalog_reader = parser, reader
     _read_catalog.cache_clear()
 
@@ -167,6 +169,7 @@ def effect_title(key):
         "life_debt": "♨️ Долг жизни", "fairy_curse": "🪬 Проклятье феи",
         "shadow_magic": "🐈‍⬛ Теневая магия",
         "yin": "⚪️ Инь", "yang": "⚫️ Ян",
+        "crystallization": "💠 Кристаллизация", "kitsune_discord": "Хатё — нарушение гармонии",
     }
     return option_name("Эффекты", key, option_name("Синергии", key, defaults.get(key, key)))
 
@@ -271,10 +274,16 @@ def player_label(player):
 def profile_keys(player):
     race = player.get("race_key")
     kind = player.get("class_key")
+    if not kitsune_choice_allowed(player.get("id"), race, kind):
+        kind = DEFAULT_CLASS
     return (
         race if option_enabled("Расы", RACES, race) else DEFAULT_RACE,
         kind if option_enabled("Классы", CLASSES, kind) else DEFAULT_CLASS,
     )
+
+def kitsune_choice_allowed(user_id, race, kind):
+    # Без ID — описание каталога, а не конкретный игрок.
+    return (race, kind) != ("beastfolk", "warrior") or user_id is None or user_id == OWNER_ID
 
 def scale(value, *modifiers):
     numerator, denominator = value, 1
@@ -335,8 +344,10 @@ def prepare_player(player, phase, *, entering=False, changing_phase=False, game=
     if (race, kind) == ("slime", "mage"):
         player.pop("absorbed", None)
         player.pop("evolved", None)
+    else:
+        player.pop("crystal_marks", None)
     if (race, kind) != ("beastfolk", "warrior"):
-        for key in ("kitsune_yin", "kitsune_yang", "kitsune_guard_turn", "kitsune_blood_loss"):
+        for key in ("kitsune_yin", "kitsune_yang", "kitsune_guard_turn", "kitsune_blood_loss", "kitsune_yin_penalty_turn"):
             player.pop(key, None)
     if (race, kind) == ("human", "assassin"):
         # Старые накопления не должны обходить новый запрет.
@@ -727,6 +738,7 @@ def player_snapshot(player, completed_turn):
         "retribution_remaining": remaining if active else 0,
         "harpy_mana_bonus": player.get("harpy_mana_bonus", 0) if profile_keys(player)[0] == "harpy" else 0,
         "geo_remaining": geo_remaining(player, completed_turn),
+        "crystal_marks": crystal_marks(player) if player["hp"] > 0 else 0,
         "swamp_boost": bool(player.get("swamp_boost")) and player["hp"] > 0,
         "poison_remaining": poison_remaining(player, completed_turn),
         **shadow_snapshot(player, completed_turn),
@@ -734,6 +746,7 @@ def player_snapshot(player, completed_turn):
         "life_tree_remaining": life_tree_remaining(player, completed_turn),
         "kitsune_yin": bool(player.get("kitsune_yin")) if is_kitsune(player) else False,
         "kitsune_yang": bool(player.get("kitsune_yang")) if is_kitsune(player) else False,
+        "kitsune_yin_penalty": is_kitsune(player) and player["hp"] > 0 and player.get("kitsune_yin_penalty_turn", 0) > completed_turn,
         "neko_redirect_remaining": max(0, player.get("neko_redirect_ready", 0) - completed_turn - 1)
         if player["hp"] > 0 and profile_keys(player) == ("beastfolk", "cleric") else 0,
     }
@@ -779,6 +792,11 @@ def receive_damage(ctx, player, target, damage, *, record_hit=True, attacker=Non
         reduced = scale(damage, 50)
         report = ctx.setdefault("kitsune_reports", {}).setdefault(recipient["id"], {})
         report["kitsune_absorbed"] = report.get("kitsune_absorbed", 0) + damage - reduced
+        damage = reduced
+    if marks := crystal_marks(recipient):
+        reduced = scale(damage, 100 - 10 * marks)
+        report = ctx.setdefault("crystal_reports", {}).setdefault(recipient["id"], {})
+        report["crystal_absorbed"] = report.get("crystal_absorbed", 0) + damage - reduced
         damage = reduced
     damage, mana_loss = elemental_split_damage(recipient, damage)
     if mana_loss:
@@ -1015,9 +1033,26 @@ def elemental_geo(player, opponent, number, report, *, dealt=False, received=Fal
     # Новый эффект не даёт ману немедленно; уже действующий — +1 за сравнение.
     if marks.get(str(player["id"]), 0) >= number and player["hp"] > 0 and not blocked:
         report["geo_mana"] = report.get("geo_mana", 0) + restore_resource(player, "mana", 1)
-    if dealt and randrange(100) < 14:
+    if dealt and randrange(100) < 40:
         marks[str(player["id"])] = number + 3
         report["geo_applied"] = True
+
+
+def crystal_marks(player):
+    return max(0, min(6, player.get("crystal_marks", 0))) if is_elemental(player) else 0
+
+
+def crystal_gain(player, report, *, lost=False, defending=False):
+    if not is_elemental(player) or player["hp"] <= 0 or not (lost or defending):
+        return
+    marks = crystal_marks(player) + 1
+    player["crystal_marks"] = 0 if marks == 7 else marks
+    report["crystal_reset" if marks == 7 else "crystal_gained"] = True
+
+
+def crystal_turn_end(player, report, *, blocked=False):
+    if player["hp"] > 0 and not blocked and (marks := crystal_marks(player)):
+        report["crystal_mana"] = restore_resource(player, "mana", 2 * marks)
 
 
 def hp_lines(game, title):
@@ -1151,8 +1186,21 @@ def is_kitsune(player):
     return profile_keys(player) == ("beastfolk", "warrior")
 
 
-def kitsune_failed_attack(player, action, report):
+def kitsune_failed_attack(player, action, report, number):
     if not is_kitsune(player) or player["hp"] <= 0 or not action:
+        return
+    if action.key == "blade":
+        yin, yang = bool(player.pop("kitsune_yin", False)), bool(player.pop("kitsune_yang", False))
+        report["kitsune_marks_used"] = [key for key, present in (("yin", yin), ("yang", yang)) if present]
+        if yin or yang:
+            report["kitsune_zen_failed"] = True
+        if yin:
+            player["kitsune_yin_penalty_turn"] = number + 1
+            report["kitsune_yin_penalty_applied"] = True
+        if yang:
+            loss = min(max(0, player["hp"] - 1), scale(player["max_hp"], 20))
+            lose_hp(player, loss)
+            report["kitsune_yang_cost"] = loss
         return
     mark = {"slash": "yin", "break": "yang"}.get(action.key)
     if mark and not player.get(f"kitsune_{mark}"):
@@ -1188,6 +1236,9 @@ def kitsune_attack_power(player, action, damage, number, report):
         report["kitsune_marks_used"] = [key for key, present in (("yin", yin), ("yang", yang)) if present]
         player.pop("kitsune_yin", None)
         player.pop("kitsune_yang", None)
+    if player.get("kitsune_yin_penalty_turn") == number:
+        damage = scale(damage, 50)
+        report["kitsune_yin_penalty_used"] = True
     return damage
 
 
@@ -1198,6 +1249,8 @@ def kitsune_turn_end(player, number, report, blocked=False):
         report["kitsune_mana"] = restore_resource(player, "mana", 2)
     if lost := player.pop("kitsune_blood_loss", 0):
         report["kitsune_blood_loss"] = lost
+    if player.get("kitsune_yin_penalty_turn", 0) <= number:
+        player.pop("kitsune_yin_penalty_turn", None)
     if player.get("kitsune_guard_turn", 0) <= number:
         player.pop("kitsune_guard_turn", None)
 
@@ -1305,6 +1358,8 @@ def finish_turn(ctx, targets):
                 shadow_apply(game, number, report)
 
     for player, target, report in targets:
+        crystal_turn_end(player, report, blocked=target.get("blocked", False) or player.get("regen_block_until", 0) >= number)
+        report.update(ctx.get("crystal_reports", {}).get(player["id"], {}))
         kitsune_turn_end(player, number, report, blocked=target.get("blocked", False) or player.get("regen_block_until", 0) >= number)
         report.update(ctx.get("kitsune_reports", {}).get(player["id"], {}))
         samurai_debt_tick(player, ctx.get("samurai_debt_before", {}).get(player["id"], 0), report)
@@ -1352,6 +1407,12 @@ def player_lines(data, title):
         lines.append("Израсходованы метки: " + ", ".join(escape(effect_title(mark)) for mark in marks))
     yin_name, yang_name = escape(effect_title("yin")), escape(effect_title("yang"))
     zen_name = escape(skill_title("kitsune_blade") or "☯ Цзэн")
+    if data.get("kitsune_zen_failed"):
+        lines.append(f"{zen_name}: {escape(effect_title('kitsune_discord'))}, метки утрачены")
+    if data.get("kitsune_yin_penalty") or data.get("kitsune_yin_penalty_applied"):
+        lines.append(f"{yin_name}: урон навыков следующего хода ×0,5")
+    if data.get("kitsune_yin_penalty_used"):
+        lines.append(f"{yin_name}: штраф к урону навыка ×0,5")
     if data.get("kitsune_zen_balance"):
         lines.append(f"{zen_name}: абсолютный баланс — усиление урона и защита")
     for key, label, unit in (("kitsune_mana", f"{yin_name}: +", " маны"),
@@ -1408,6 +1469,17 @@ def player_lines(data, title):
         lines.append(f"💠 Хрупкий: −{amount} маны")
     if amount := data.get("geo_mana"):
         lines.append(f"{escape(effect_title('geo'))}: +{amount} маны")
+    crystal_title = escape(effect_title("crystallization"))
+    if data.get("crystal_reset"):
+        lines.append(f"{crystal_title}: седьмая метка — сброс накоплений")
+    if data.get("crystal_gained"):
+        lines.append(f"{crystal_title}: получена метка Гео")
+    if marks := data.get("crystal_marks"):
+        lines.append(f"{crystal_title}: {marks}/6 | +{2 * marks} маны/ход | −{10 * marks}% урона")
+    if amount := data.get("crystal_mana"):
+        lines.append(f"{crystal_title}: +{amount} маны")
+    if amount := data.get("crystal_absorbed"):
+        lines.append(f"{crystal_title}: поглощено {amount} ед. урона")
     if data.get("geo_applied"):
         lines.append(f"Наложено: {escape(effect_title('geo'))} на 3 хода")
     if remaining := data.get("geo_remaining"):

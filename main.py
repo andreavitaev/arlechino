@@ -614,7 +614,7 @@ def premiumize_keyboard(markup, stickers=None):
 
     rows = []
     changed = False
-    for row in markup.inline_keyboard:
+    for row in (markup.inline_keyboard if hasattr(markup, "inline_keyboard") else markup.keyboard):
         buttons = []
         for button in row:
             match = _PREMIUM_EMOJI_PATTERN.match(button.text)
@@ -632,7 +632,10 @@ def premiumize_keyboard(markup, stickers=None):
 
     if changed:
         markup = copy(markup)
-        markup.inline_keyboard = rows
+        if hasattr(markup, "inline_keyboard"):
+            markup.inline_keyboard = rows
+        else:
+            markup.keyboard = rows
     return markup
 
 def premium_telegram_method(bot, method, field, channel_ids):
@@ -1201,7 +1204,7 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
             "<b>В личном чате:</b>\n"
             "/help — список команд"
         )
-        if characters:
+        if characters or profiles:
             text += "\n/about — анкеты персонажей"
         if heroes_enabled:
             text += (
@@ -1267,16 +1270,17 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
 
         send_help(message.chat.id)
 
-    def command_stat(message):
-        user = getattr(message, "from_user", None)
-        if (user is None or user.is_bot or getattr(message, "sender_chat", None) is not None
-                or getattr(message, "forward_origin", None)):
-            return
-        # Даже если канал персонажа сейчас недоступен, его сохранённая
-        # статистика остаётся доступной. Отсутствие БД не заменяем нулями.
+    def character_menu_label(key, module):
+        if key == "arlekhino":
+            return "🪶 Арлекино"
+        return f"{getattr(module, 'CHARACTER_EMOJI', '🎭')} {module.character_name() or key}"
+
+    def stat_page(user, selected=None):
         character_counts = []
         for key, module in characters.items():
-            name = module.character_name() or key
+            if selected is not None and key != selected:
+                continue
+            name = character_menu_label(key, module)
             values = None
             if key in game_characters and callable(getattr(module, "hero_statistics", None)):
                 try:
@@ -1285,14 +1289,48 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
                     print(f"Ошибка статистики персонажа {key}: {error}")
             character_counts.append((name, values))
         try:
-            blocks = profiles.statistics_blocks(user, character_counts)
+            blocks = profiles.statistics_blocks(user, character_counts,
+                selected=character_counts[0] if selected is not None and character_counts else None)
         except (sqlite3.Error, OSError) as error:
             print(f"Ошибка статистики героя: {error}")
             blocks = ["Не удалось прочитать статистику героя."]
+        keyboard = types.InlineKeyboardMarkup()
+        if selected is None:
+            for key, module in characters.items():
+                keyboard.add(types.InlineKeyboardButton(character_menu_label(key, module),
+                    callback_data=f"stat_page:{user.id}:{key}"))
+        else:
+            keyboard.add(types.InlineKeyboardButton("❰ К общей статистике", callback_data=f"stat_page:{user.id}:all"))
+        return "\n\n".join(blocks), keyboard if selected is not None or characters else None
+
+    def command_stat(message):
+        user = getattr(message, "from_user", None)
+        if (user is None or user.is_bot or getattr(message, "sender_chat", None) is not None
+                or getattr(message, "forward_origin", None)):
+            return
+        text, keyboard = stat_page(user)
         thread_id = getattr(message, "message_thread_id", None) if getattr(message, "is_topic_message", False) else None
-        # Длинные списки персонажей разбиваем штатным HTML-форматтером.
-        for part in split_about_text("\n\n".join(blocks)):
-            bot.send_message(message.chat.id, part, message_thread_id=thread_id)
+        parts = split_about_text(text)
+        for i, part in enumerate(parts):
+            bot.send_message(message.chat.id, part, message_thread_id=thread_id,
+                             reply_markup=keyboard if i == len(parts)-1 else None)
+
+    def callback_stat(call):
+        _, uid, selected = call.data.split(":", 2)
+        if not call.message or uid != str(call.from_user.id):
+            ui.answer_about_callback(call.id, "Это статистика другого героя.")
+            return
+        if selected != "all" and selected not in characters:
+            ui.answer_about_callback(call.id, "Персонаж недоступен.")
+            return
+        if not ui.answer_about_callback(call.id):
+            return
+        text, keyboard = stat_page(call.from_user, None if selected == "all" else selected)
+        try:
+            ui.send_or_edit(call.message.chat.id, text, call.message.message_id, keyboard)
+        except ApiTelegramException as error:
+            if error.error_code != 400 or "message is not modified" not in error.description.lower():
+                raise
 
     def command_file_id(message):
         sender = getattr(message, "from_user", None)
@@ -1364,7 +1402,6 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
             if getattr(message, "is_topic_message", False) else None
         )
         prompt = {
-            "about": "Чью анкету ты хочешь открыть?",
             "fight": "Кого ты хочешь вызвать на бой?",
             "check": "С кем ты хочешь провести социальную проверку?",
         }[action]
@@ -1410,7 +1447,7 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
                 bot.answer_callback_query(call.id, "Выбрать персонажа может только инициатор.")
                 return
             action = data["action"]
-            options = characters if action == "about" else available_game_characters()
+            options = available_game_characters()
             module = None
             if choice != "cancel":
                 if not choice.isdecimal() or int(choice) >= len(data["options"]):
@@ -1434,15 +1471,100 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
                 refresh_resources()
             getattr(module, f"command_{action}")(original)
 
+    # ===== ОБЩАЯ АНКЕТА ПЕРСОНАЖЕЙ =====
+    developer_path = ROOT_DIR / "heros" / "db" / "developer.txt"
+
+    def developer_data():
+        if not profiles or not heroes_enabled:
+            return None
+        content = ui.read_text(developer_path)
+        if not content:
+            return None
+        fields = {item["title"]: item for item in ui.parse_categories(content)}
+        main = fields.get("Главная", {})
+        bio = fields.get("Кто она?", {})
+        from types import SimpleNamespace
+        try:
+            user = bot.get_chat(OWNER_ID)
+        except (ApiException, RequestException):
+            user = SimpleNamespace(id=OWNER_ID, first_name="Владелец бота", last_name=None, username=None)
+        profile = profiles.get_profile(OWNER_ID)
+        name = profiles.display_name(user)
+        identity = {"id": OWNER_ID, "race_key": profile.race_key, "class_key": profile.class_key}
+        emoji = profiles.heros.player_emoji(identity)
+        return user, profile, name, emoji, main.get("text") or (content if not fields else ""), bio.get("text") or ""
+
+    def about_page(chat_id, page="menu", message_id=None, current_media=False):
+        developer = developer_data()
+        keyboard = types.InlineKeyboardMarkup()
+        def add(label, target):
+            keyboard.add(types.InlineKeyboardButton(label, callback_data=f"common_about:{target}"))
+        if page == "menu":
+            text = "Чью анкету ты хочешь открыть?"
+            for key, module in characters.items():
+                add(character_menu_label(key, module), f"character:{key}")
+            if developer:
+                add(f"{developer[3]} {developer[2]}", "developer")
+            if not characters and not developer:
+                text = "Нет доступных анкет персонажей."
+        elif page.startswith("character:") and (module := characters.get(page.split(":", 1)[1])):
+            with ui.about_lock:
+                if (chat_id, message_id) in ui.replaced_messages:
+                    return
+                return module.show_about_menu(chat_id, message_id, current_media=current_media)
+        elif developer and page in ("developer", "bio", "abilities", "battle", "social", "weaknesses"):
+            user, profile, name, emoji, intro, bio = developer
+            if page == "developer":
+                text = intro or f"<b>{emoji} {escape(name)}</b>"
+                keyboard.row(
+                    types.InlineKeyboardButton("Кто она?", callback_data="common_about:bio"),
+                    types.InlineKeyboardButton("Способности", callback_data="common_about:abilities"),
+                    types.InlineKeyboardButton("Слабости", callback_data="common_about:weaknesses"),
+                )
+                add("❰ К персонажам", "menu")
+            elif page == "bio":
+                text, _ = profiles._show_profile(profile, user, None)
+                if bio:
+                    text += "\n\n" + bio
+                add("❰ Назад", "developer")
+            elif page == "abilities":
+                text = "<b>Способности</b>"
+                add("Боевые", "battle")
+                add("Социальные", "social")
+                add("❰ Назад", "developer")
+            else:
+                text, _ = profiles._show_effect_page(profile, page)
+                if page == "weaknesses":
+                    add("❰ Назад", "developer")
+                else:
+                    add("❰ К способностям", "abilities")
+        else:
+            text = "Анкета больше недоступна."
+            add("❰ К персонажам", "menu")
+        return ui.show_hero_page(chat_id, message_id, text, keyboard, current_media=current_media)
+
     def command_about(message):
-        if message.chat.type != "private" or not characters:
+        if message.chat.type != "private":
             return
         if refresh_resources:
             refresh_resources()
-        if len(characters) == 1:
-            next(iter(characters.values())).command_about(message)
-        else:
-            select_character(message, "about", characters)
+        about_page(message.chat.id)
+
+    def callback_common_about(call):
+        message = call.message
+        if not message or message.chat.type != "private" or message.chat.id != call.from_user.id:
+            ui.answer_about_callback(call.id)
+            return
+        if refresh_resources:
+            refresh_resources()
+        if not ui.answer_about_callback(call.id):
+            return
+        try:
+            about_page(message.chat.id, call.data.split(":", 1)[1], message.message_id,
+                       current_media=getattr(message, "content_type", "text") != "text")
+        except ApiTelegramException as error:
+            if error.error_code != 400 or "message is not modified" not in error.description.lower():
+                raise
 
     def command_game(message):
         action = telebot.util.extract_command(message.text)
@@ -1506,8 +1628,9 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
     bot.message_handler(commands=['help'])(command_help)
     bot.message_handler(commands=['file_id'])(command_file_id)
     bot.callback_query_handler(func=lambda call: call.data == 'open_help')(callback_help)
-    if characters:
+    if characters or profiles:
         bot.message_handler(commands=['about'], chat_types=['private'])(command_about)
+        bot.callback_query_handler(func=lambda call: bool(call.data) and call.data.startswith('common_about:'))(callback_common_about)
     if game_characters:
         bot.message_handler(commands=['fight', 'check'], chat_types=['group', 'supergroup'])(command_game)
     if game_characters or duels:
@@ -1516,6 +1639,7 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
         bot.message_handler(commands=["duel"], chat_types=["group", "supergroup"])(duels.command_duel)
     if profiles:
         bot.message_handler(commands=["stat"], chat_types=["private", "group", "supergroup"])(command_stat)
+        bot.callback_query_handler(func=lambda call: bool(call.data) and call.data.startswith("stat_page:") and len(call.data.split(":")) == 3)(callback_stat)
     if characters or game_characters:
         bot.callback_query_handler(
             func=lambda call: bool(call.data) and call.data.startswith("character:select:")
@@ -1594,7 +1718,7 @@ def register_character_events(bot, characters, game_characters, session_lock, re
             markup = getattr(message, "reply_markup", None)
             if not markup:
                 return
-            for row in markup.inline_keyboard:
+            for row in (markup.inline_keyboard if hasattr(markup, "inline_keyboard") else markup.keyboard):
                 for button in row:
                     data = getattr(button, "callback_data", "") or ""
                     if duels and data.startswith("duel:skill:"):
@@ -1721,7 +1845,7 @@ def main():
             channel_modules[key] = channel
         if module is not None:
             required = (
-                "register", "character_name", "command_about", "callback_about",
+                "register", "character_name", "show_about_menu", "callback_about",
                 "command_fight", "command_check", "command_hp", "game_request_context",
                 "active_hero", "inline_skills", "chosen_skill", "capture_skill_message",
                 "confirm_skill", "check_dice", "callback_check", "callback_fight",
@@ -1743,7 +1867,7 @@ def main():
     setup_premium(bot, channel_ids)
 
     if heros is not None and profiles is not None:
-        heros.configure_catalog(ui.parse_categories, ui.read_catalog_text)
+        heros.configure_catalog(ui.parse_categories, ui.read_catalog_text, OWNER_ID)
         legacy_db = ROOT_DIR / "characters" / "arlekhino" / "data" / "db" / "arlechino.sqlite3"
         try:
             profiles.init_storage(legacy_db_path=legacy_db)
