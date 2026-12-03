@@ -1250,7 +1250,8 @@ def _apply_support(game, player, item, won, roll, gap, report):
             report['note'] = 'Применение сорвано.'
         elif mode == 'potion' and _potion_allowed(game, player):
             player['potion_until'] = number + 3
-            report['note'] = f'{escape(heros.skill_title("regen_potion"))}: +2 HP/ход, 3 хода.'
+            mana_note = ', +4 маны/ход' if heros.profile_keys(player)[1] != 'warrior' and not heros.is_samurai(player) else ''
+            report['note'] = f'{escape(heros.skill_title("regen_potion"))}: +2 HP/ход{mana_note}, 3 хода.'
         elif mode == 'light' and (light := _resource('wandering_light')):
             light.activate(player)
             report['note'] = '✨ Получен огонёк.'
@@ -1463,7 +1464,12 @@ def _resolve_fight(game):
         if p['hp'] > 0:
             if potion_before[uid] >= number and not blocked:
                 healed = heros.restore_resource(p, 'hp', 2)
-                if healed: effects.append(f'{escape(heros.skill_title("regen_potion"))}: +{healed} HP')
+                mana = 0
+                if heros.profile_keys(p)[1] != 'warrior' and not heros.is_samurai(p):
+                    mana = heros.restore_resource(p, 'mana', 4)
+                restored = ([f'+{healed} HP'] if healed else []) + ([f'+{mana} маны'] if mana else [])
+                if restored:
+                    effects.append(f'{escape(heros.skill_title("regen_potion"))}: ' + ', '.join(restored))
             if light and uid in previous_lights and not blocked:
                 healed = light.restore(p, min(previous_lights[uid], light.level(p)), False)
                 mana = heros.restore_resource(p, 'mana', min(previous_lights[uid], light.level(p)))
