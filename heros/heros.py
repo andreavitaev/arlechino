@@ -1,0 +1,1641 @@
+from dataclasses import dataclass
+from functools import lru_cache
+from html import unescape, escape
+from pathlib import Path
+from random import randrange, choice as random_choice
+import re
+
+# ==================== РАСЫ И КЛАССЫ ====================
+@dataclass(frozen=True)
+class Race:
+    name: str
+    emoji: str
+    base_mana: int
+
+DEFAULT_RACE = "human"
+
+RACES = {
+    "human": Race("Человек", "👤", 30),
+    "slime": Race("Слизь", "🟢", 40),
+    "beastfolk": Race("Зверочеловек", "🐾", 20),
+    "elf": Race("Эльф", "🧝", 50),
+    "harpy": Race("Гарпия", "🐦", 30),
+}
+
+@dataclass(frozen=True)
+class CharacterClass:
+    name: str
+    physical_actions: int
+    magic_actions: int
+    healing_actions: int = 0
+
+DEFAULT_CLASS = "none"
+
+CLASSES = {
+    "none": CharacterClass("Без класса", 2, 2),
+    "warrior": CharacterClass("Воин", 3, 1),
+    "mage": CharacterClass("Маг", 1, 3),
+    "cleric": CharacterClass("Клирик", 1, 3, 2),
+    "assassin": CharacterClass("Ассасин", 2, 2),
+}
+
+PHASE_HP = {1: 50, 2: 75}
+
+@dataclass(frozen=True)
+class Synergy:
+    thumbnail_key: str
+    name: str
+    emoji: str
+
+SYNERGIES = {
+    ("elf", "mage"): Synergy("druid", "Друид", "🌿"),
+    ("elf", "warrior"): Synergy("paladin", "Паладин", "🛡️"),
+    ("beastfolk", "cleric"): Synergy("neko", "Неко", "🐱"),
+    ("beastfolk", "warrior"): Synergy("kitsune", "Кицуне", "🦊"),
+    ("beastfolk", "assassin"): Synergy("kunoichi", "Кунаичи", "🥷"),
+    ("harpy", "cleric"): Synergy("swamp_mage", "Болотный маг", "🐦‍⬛"),
+    ("slime", "mage"): Synergy("elemental", "Элементаль", "💠"),
+    ("slime", "cleric"): Synergy("fairy", "Фея", "🦋"),
+    ("human", "assassin"): Synergy("samurai", "Самурай", "🗡️"),
+    ("human", "none"): Synergy("traveler", "Путник", "🧭"),
+}
+SLIMELETTE = Synergy("slimelette", "Слаймолетта", "🔵")
+
+@dataclass(frozen=True)
+class Action:
+    key: str
+    label: str
+    power: tuple[int, int, int]
+    cost: int = 0
+    healing: str = ""
+    boost: bool = False
+
+    @property
+    def support(self):
+        return bool(self.healing or self.boost)
+
+ATTACK = Action("basic", "Обычная атака", (1, 5, 8))
+ELEMENTAL_ATTACK = Action("basic", "Обычная атака", ATTACK.power, 1)
+SAMURAI_ONI = Action("oni", "👹 Последний Они - Закат", (3, 6, 8), 8)
+SWAMP_BOOST = Action("heal", "Воля Болотной хозяйки", (50, 50, 50), 5, boost=True)
+ACTIONS = {
+    "none": (
+        ATTACK, Action("push", "Сильный выпад", (2, 5, 7)),
+        Action("spark", "Искра", (3, 6, 8), 4),
+        Action("burst", "Магический импульс", (4, 7, 10), 8),
+    ),
+    "warrior": (
+        ATTACK, Action("slash", "Рубящий удар", (2, 5, 9)),
+        Action("break", "Сокрушительный удар", (1, 4, 10)),
+        Action("blade", "Зачарованный клинок", (3, 5, 7), 5),
+    ),
+    "mage": (
+        ATTACK, Action("spark", "Искра", (3, 5, 7), 4),
+        Action("wave", "Чародейская волна", (4, 7, 9), 7),
+        Action("storm", "Магическая буря", (5, 8, 11), 10),
+    ),
+    "cleric": (
+        ATTACK, Action("ray", "Луч света", (3, 5, 8), 5),
+        Action("heal", "Исцеление", (5, 10, 15), 5, "hp"),
+        Action("prayer", "Молитва обновления", (7, 13, 20), 4, "mana"),
+    ),
+    "assassin": (
+        ATTACK, Action("cut", "Быстрый порез", (1, 3, 5)),
+        Action("shade", "Теневой укол", (3, 5, 7), 3),
+        Action("veil", "Теневой разрез", (3, 6, 8), 8),
+    ),
+}
+DESCRIPTION = "Выбери атаку, лечение или расовое действие."
+PROMPT = "Какое действие выполнит герой?"
+ROLL_VALUE = 1
+EFFECT = {
+    "on_player_start": 25, 
+    "modify_comparison": 110,
+    "on_damage": 145,
+    "report_lines": 60,
+    "on_opponent_damage": 5,
+    "on_player_end": 120,
+    "player_lines": 50,
+}
+
+# ==================== КАТАЛОГ ГЕРОЕВ ====================
+DESCRIPTIONS_PATH = Path(__file__).resolve().parent / "db" / "descriptions.txt"
+_catalog_parser = None
+_catalog_reader = None
+
+def configure_catalog(parser, reader):
+    global _catalog_parser, _catalog_reader
+    _catalog_parser, _catalog_reader = parser, reader
+    _read_catalog.cache_clear()
+
+@lru_cache(maxsize=1)
+def _read_catalog(content):
+    return _catalog_parser(content)
+
+def catalog():
+    if _catalog_parser is None:
+        return []
+    return _read_catalog(_catalog_reader(DESCRIPTIONS_PATH))
+
+def chapter(*path):
+    children = catalog()
+    for title in path:
+        item = next((node for node in children if node["title"] == title), None)
+        if item is None:
+            return {}
+        children = item["children"]
+    return item
+
+def fields(*path):
+    return chapter(*path).get("fields", {})
+
+def option_enabled(section, choices, key):
+    return key in choices and bool(fields(section).get(key))
+
+def option_name(section, key, fallback):
+    return " ".join(fields(section).get(key, "").split()) or fallback
+
+def skill_title(key):
+    return " ".join(fields("Названия способностей").get(key, "").split())
+
+def effect_title(key):
+    """Общие названия эффектов; старый раздел поддерживается для совместимости."""
+    defaults = {
+        "holy": "💫 Святая магия", "stone_magic": "🪨 Магия камня",
+        "retribution": "⚕️ Воздаяние", "poison": "🫟 Отравление",
+        "geo": "🪨 Гео", "bleeding": "🩸 Кровотечение",
+        "life_debt": "♨️ Долг жизни", "fairy_curse": "🪬 Проклятье феи",
+        "shadow_magic": "🐈‍⬛ Теневая магия",
+        "yin": "⚪️ Инь", "yang": "⚫️ Ян",
+    }
+    return option_name("Эффекты", key, option_name("Синергии", key, defaults.get(key, key)))
+
+
+def action_key(kind, action, player=None):
+    if action.key == "basic":
+        return "basic"
+    if player is not None and is_kitsune(player):
+        return f"kitsune_{action.key}"
+    if action.key == "oni":
+        return "samurai_oni"
+    if action.key in ("ray", "heal") and player is not None and is_swamp_mage(player):
+        return f"swamp_mage_{action.key}"
+    if player is not None and profile_keys(player) == ("elf", "mage"):
+        return f"druid_{action.key}"
+    return f"{kind}_{action.key}"
+
+def action_title(kind, action, player=None):
+    return skill_title(action_key(kind, action, player))
+
+def available_actions(kind, player=None):
+    enabled = option_enabled("Классы", CLASSES, kind)
+    actions = ACTIONS[kind]
+    if player is not None and is_elemental(player):
+        actions = (ELEMENTAL_ATTACK, *actions[1:])
+    elif player is not None and is_swamp_mage(player):
+        actions = tuple(SWAMP_BOOST if action.key == "heal" else action for action in actions)
+    elif player is not None and is_kitsune(player):
+        # В анкете показываем весь класс, в бою Цзэн доступен только с метками и маной.
+        live = "mana" in player
+        ready = not live or (player["mana"] > 0 and (player.get("kitsune_yin") or player.get("kitsune_yang")))
+        actions = tuple(Action("blade", "Цзэн", (5, 30, 30), player.get("mana", 1)) if a.key == "blade" else a
+                        for a in actions if a.key != "blade" or ready)
+    elif player is not None and samurai_oni_ready(player) and skill_title("samurai_oni"):
+        actions = tuple(SAMURAI_ONI if action.key == "veil" else action for action in actions)
+    return [action for action in actions
+            if (enabled or action.key == "basic") and action_title(kind, action, player)]
+
+def is_elemental(player):
+    return profile_keys(player) == ("slime", "mage")
+
+
+def is_swamp_mage(player):
+    return profile_keys(player) == ("harpy", "cleric")
+
+
+def attack_marker(player, action):
+    # Гниль богов уже содержит эмодзи в собственном названии.
+    key = "shadow_magic" if is_shadow_attack(player, action) else (
+        "stone_magic" if action and not action.support and is_elemental(player) else (
+            "holy" if action and is_holy_attack(player, action) else None))
+    if not key:
+        return ""
+    marker = effect_title(key).split()[0]
+    return marker + " " if not marker[0].isalnum() else ""
+
+
+def is_holy_attack(player, action):
+    return (
+        bool(action.cost) and not action.support
+        and profile_keys(player)[0] != "harpy"
+        and profile_keys(player) in (("elf", "mage"), ("elf", "warrior"), ("beastfolk", "cleric"))
+    )
+
+def choice_key(effect, player, choice):
+    mode = choice.get("mode") or choice.get("kind")
+    if effect == "hero_action":
+        action = _selected_action(player, choice)
+        return action_key(profile_keys(player)[1], action, player) if action else mode
+    if effect == "lionia":
+        prefix = "fairy" if profile_keys(player) == ("slime", "cleric") else "lionia"
+        return f"{prefix}_{mode}"
+    if effect in ("scarlet_bind", "flower_cover"):
+        return f"{effect}_{mode}"
+    return effect
+
+def category_emoji(race_key):
+    return RACES.get(race_key, RACES[DEFAULT_RACE]).emoji
+
+def player_synergy(player):
+    if player.get("evolved") or player.get("absorbed", {}).get("evolved"):
+        return SLIMELETTE
+    return SYNERGIES.get(profile_keys(player))
+
+def player_class_name(player):
+    race, kind = profile_keys(player)
+    synergy = player_synergy(player)
+    if synergy:
+        key = "slimelette" if synergy is SLIMELETTE else f"{race}_{kind}"
+        return option_name("Синергии", key, synergy.name)
+    if kind == DEFAULT_CLASS:
+        return ""
+    return option_name("Классы", kind, CLASSES[kind].name)
+
+def player_emoji(player):
+    synergy = player_synergy(player)
+    return synergy.emoji if synergy else category_emoji(profile_keys(player)[0])
+
+def player_label(player):
+    return f'{player_emoji(player)} {player["tag"]}'
+
+def profile_keys(player):
+    race = player.get("race_key")
+    kind = player.get("class_key")
+    return (
+        race if option_enabled("Расы", RACES, race) else DEFAULT_RACE,
+        kind if option_enabled("Классы", CLASSES, kind) else DEFAULT_CLASS,
+    )
+
+def scale(value, *modifiers):
+    numerator, denominator = value, 1
+    for percent in modifiers:
+        numerator *= percent
+        denominator *= 100
+    return (numerator + denominator // 2) // denominator
+
+# ===== РАСОВЫЕ БОНУСЫ ГАРПИИ =====
+def harpy_mana_bonus(player, game):
+    if profile_keys(player)[0] != "harpy" or not game or game.get("type") != "fight":
+        return 0
+    if "side" not in player:
+        return 10  # Битва с персонажем.
+    return 20 if any(p.get("side") != player["side"] and profile_keys(p)[1] == "mage"
+                     for p in game["players"]) else 0
+
+def harpy_physical_bonus(player, magical, *, opponent=None, versus_character=False):
+    if magical or profile_keys(player)[0] != "harpy":
+        return 0
+    if versus_character:
+        return 5
+    return 10 if opponent is not None and profile_keys(opponent)[1] == "warrior" else 0
+
+def limits(race, kind, phase, *, mana_bonus=0):
+    hp = scale(
+        PHASE_HP[phase],
+        75 if race == "elf" else 100,
+        150 if (race, kind) == ("elf", "warrior") else 100,
+        75 if (race, kind) == ("slime", "mage") else 100,
+    )
+    if (race, kind) == ("elf", "warrior"):
+        hp += 50
+    mana = scale(
+        RACES[race].base_mana,
+        125 if race == "elf" else 100,
+        {"warrior": 75, "mage": 110}.get(kind, 100),
+        100 + mana_bonus,
+    )
+    return hp, mana
+
+def adjust_max_hp(player, hp):
+    if player["hp"] > 0:
+        player["hp"] = min(hp, max(1, player["hp"] + hp - player["max_hp"]))
+    player["max_hp"] = hp
+
+def prepare_player(player, phase, *, entering=False, changing_phase=False, game=None):
+    race, kind = profile_keys(player)
+    # Без боевого контекста (например, анкета) — обычный максимум маны.
+    bonus = harpy_mana_bonus(player, game)
+    hp, mana = limits(race, kind, phase, mana_bonus=bonus)
+    if race == "harpy":
+        player["harpy_mana_bonus"] = bonus
+    else:
+        player.pop("harpy_mana_bonus", None)
+    changed_profile = (race, kind) != (player.get("race_key"), player.get("class_key"))
+    player.update(race_key=race, class_key=kind)
+    if (race, kind) == ("slime", "mage"):
+        player.pop("absorbed", None)
+        player.pop("evolved", None)
+    if (race, kind) != ("beastfolk", "warrior"):
+        for key in ("kitsune_yin", "kitsune_yang", "kitsune_guard_turn", "kitsune_blood_loss"):
+            player.pop(key, None)
+    if (race, kind) == ("human", "assassin"):
+        # Старые накопления не должны обходить новый запрет.
+        player.pop("wandering_light", None)
+        player.pop("lionia_guard", None)
+        if not player.get("fairy_double"):
+            player.pop("lionia_double", None)
+    else:
+        player.pop("samurai_debt", None)
+        player.pop("samurai_debt_character_turn", None)
+    if (race, kind) != ("beastfolk", "assassin"):
+        player.pop("shadow_clone", None)
+        player.pop("shadow_clone_ready", None)
+    if (race, kind) != ("beastfolk", "cleric"):
+        player.pop("neko_redirect_ready", None)
+    if (race, kind) != ("elf", "warrior"):
+        player.pop("retribution_level", None)
+        player.pop("retribution_until", None)
+    if entering:
+        player.update(hp=hp, max_hp=hp, mana=mana, max_mana=mana)
+    elif changing_phase:
+        adjust_max_hp(player, hp)
+        player.update(mana=mana, max_mana=mana)
+    else:
+        if changed_profile:
+            player.update(hp=min(player["hp"], hp), max_hp=hp)
+            player["mana"] = min(player.get("mana", mana), mana)
+            player["max_mana"] = mana
+            if race != "slime":
+                player.pop("absorbed", None)
+        elif (race, kind) == ("elf", "warrior") and player["max_hp"] != hp:
+            adjust_max_hp(player, hp)
+        if (race, kind) == ("slime", "mage") and player["max_hp"] != hp:
+            adjust_max_hp(player, hp)
+        if race == "harpy" and not changed_profile:
+            # При изменении состава сохраняем уже потраченную ману.
+            # При прежнем максимуме повторный вызов ничего не восстанавливает.
+            old_max = player.get("max_mana", mana)
+            player["mana"] = max(0, min(mana, player.get("mana", old_max) + mana - old_max))
+            player["max_mana"] = mana
+        player.setdefault("max_mana", mana)
+        player.setdefault("mana", mana)
+
+def on_turn_start(game):
+    for player in game["players"]:
+        prepare_player(player, game["phase"], game=game)
+
+# ===== САМУРАЙ: ДОЛГ ЖИЗНИ =====
+SAMURAI_DEBT_MAX = 3
+
+
+def is_samurai(player):
+    return profile_keys(player) == ("human", "assassin")
+
+
+def samurai_debt(player):
+    return max(0, min(SAMURAI_DEBT_MAX, int(player.get("samurai_debt", 0)))) if is_samurai(player) else 0
+
+
+def gain_samurai_debt(player, *, character_turn=None):
+    if not is_samurai(player) or player["hp"] <= 0:
+        return 0
+    # Несколько наложений блокировки от персонажа в одном ходу — один прирост.
+    if character_turn is not None:
+        if player.get("samurai_debt_character_turn") == character_turn:
+            return 0
+        player["samurai_debt_character_turn"] = character_turn
+    before = samurai_debt(player)
+    player["samurai_debt"] = min(SAMURAI_DEBT_MAX, before + 1)
+    return player["samurai_debt"] - before
+
+
+def life_debt_line(level, maximum=10):
+    filled = max(0, min(maximum, int(level)))
+    return "𝕃𝕚𝕗𝕖'𝕤 𝕡𝕦𝕣𝕡𝕠𝕤𝕖: " + "█" * filled + "░" * (maximum - filled)
+
+
+def samurai_oni_ready(player):
+    return is_samurai(player) and player.get("hp") == 1 and samurai_debt(player) == SAMURAI_DEBT_MAX
+
+
+def attack_power(action, gap, roll):
+    """Вызывается только после победы в сравнении."""
+    return 20 if action.key == "oni" and roll >= 6 else action.power[min(gap, 3) - 1]
+
+
+def samurai_roll(player, roll):
+    return roll + int(is_samurai(player) and player["hp"] == 1)
+
+
+def samurai_debt_tick(player, before, report):
+    # Расход HP начинается со следующего хода после заполнения шкалы.
+    current = samurai_debt(player)
+    if player["hp"] > 1 and before == current == SAMURAI_DEBT_MAX:
+        loss = min(5, player["hp"] - 1)
+        lose_hp(player, loss)
+        report["samurai_debt_damage"] = loss
+    if is_samurai(player) and current != before:
+        report["samurai_debt_change"] = current - before
+
+
+def apply_samurai_bleed(player, recipient, number, report):
+    if not is_samurai(player) or recipient["hp"] <= 0:
+        return False
+    recipient["bleed_until"] = number + 4
+    gain_samurai_debt(player)
+    report["samurai_bleed_applied"] = True
+    return True
+
+
+def bleeding_remaining(target, completed_turn):
+    # Совместимость с активными битвами старых версий Арлекино.
+    return max(0, target.get("bleed_until", completed_turn + target.get("samurai_bleed", 0)) - completed_turn) if target["hp"] > 0 else 0
+
+
+def lose_hp(target, amount, *, enemy_damage=False):
+    """Списывает уже рассчитанные HP и учитывает потери в текущем ходе."""
+    target["hp"] -= amount
+    if "_turn_hp_lost" in target:
+        target["_turn_hp_lost"] += amount
+    if enemy_damage and amount > 0 and is_kitsune(target):
+        lost = min(target["mana"], scale(amount, 20))
+        target["mana"] -= lost
+        target["kitsune_blood_loss"] = target.get("kitsune_blood_loss", 0) + lost
+
+
+def hp_line(data, *, label="𝐇𝐏"):
+    """Потери HP за ход, если они были; старые снимки без потерь совместимы."""
+    line = f'{label}: {data["hp"]} / {data["max_hp"]}'
+    if lost := data.get("hp_lost", 0):
+        line += f" | -{lost} HP"
+    return line
+
+
+def restore_resource(player, resource, amount, *, regeneration=False, healer=None):
+    if regeneration and resource == "mana" and is_elemental(player):
+        amount = scale(amount, 150)
+    cap = player.get(f"max_{resource}", 0)
+    current = player.get(resource, 0)
+    restored = max(0, min(amount, cap - current))
+    if restored:
+        player[resource] += restored
+        if resource == "hp" and healer is not None and healer["id"] != player["id"] and samurai_debt(player):
+            player["samurai_debt"] = samurai_debt(player) - 1
+    return restored
+
+def sacrifice_light(player, light, cost, report):
+    spent = sum(light.remove_stack(player) for _ in range(cost))
+    if player.get("absorbed", {}).get("talent") == "fairy":
+        if spent:
+            player["fairy_curse_double"] = True
+        loss = min(player["hp"], 20 * spent)
+        lose_hp(player, loss)
+        report["fairy_curse_damage"] = report.get("fairy_curse_damage", 0) + loss
+    return spent
+
+def unblock_resurrected(game, ally_id):
+    for player in game["players"]:
+        if player.get("absorbed", {}).get("ally_id") == ally_id:
+            player.pop("absorbed")
+
+def _plain_name(player):
+    return unescape(player["tag"].split(">", 1)[-1].removesuffix("</a>"))
+
+def _bonus_kind(ally):
+    return {
+        ("elf", "warrior"): "paladin", ("elf", "mage"): "druid",
+        ("beastfolk", "assassin"): "kunoichi", ("slime", "cleric"): "fairy",
+    }.get(profile_keys(ally), profile_keys(ally)[1])
+
+def opponent_choices(game, player, load_buff):
+    race, kind = profile_keys(player)
+    number = game["turn"]["number"]
+    choices = []
+    if is_elemental(player) and player["mana"] == 0:
+        return choices  # Обычный бросок становится защитой.
+    for action in available_actions(kind, player):
+        if action.key == "basic" or action.cost > player["mana"]:
+            continue
+        prefix = attack_marker(player, action)
+        price = " · вся мана" if is_kitsune(player) and action.key == "blade" else f" · {action.cost} маны" if action.cost else ""
+        choices.append({
+            "label": f"{prefix}{action_title(kind, action, player)}{price}", "mode": action.key,
+            "kind": "healing" if action.support else "hero_attack",
+            "roll": True, "reply_target": action.support,
+        })
+
+    if life_tree_available(game, player, number):
+        choices.append({"label": f'{skill_title("druid_life_tree")} · {LIFE_TREE_COST} маны',
+                        "mode": "druid_life_tree", "kind": "defense", "roll": True, "reply_target": True})
+
+    if shadow_clone_available(player, number):
+        choices.append({"label": f'{skill_title("kunoichi_shadow_clone")} · 10 маны',
+                        "mode": "kunoichi_shadow_clone", "kind": "defense", "roll": True})
+
+    if race == "beastfolk" and number >= player.get("dodge_ready", 0):
+        choices.append({"label": skill_title("dodge"), "mode": "dodge", "kind": "dodge", "roll": True})
+
+    if race == "elf" and player["mana"] < player["max_mana"]:
+        choices.append({"label": f'{skill_title("focus")} · до 4 маны', "mode": "focus", "kind": "focus", "roll": True})
+
+    if race == "slime" and not is_elemental(player) and not player.get("absorbed"):
+        claimed = {
+            p["absorbed"]["ally_id"] for p in game["players"] if p.get("absorbed")
+        }
+        claimed.update(
+            action["choice"]["target_id"]
+            for action in game["turn"].get("opponent_actions", {}).values()
+            if action.get("choice", {}).get("mode") == "absorb"
+        )
+        choices.extend(
+            {"label": f'{skill_title("absorb")} {_plain_name(ally)}', "mode": "absorb", "target_id": ally["id"]}
+            for ally in game["players"]
+            if ally["id"] not in claimed and ally["hp"] <= 0 and not ally.get("lionia_revive_turn")
+        )
+
+    return choices
+
+def _selected_action(player, choice):
+    kind = profile_keys(player)[1]
+    mode = choice.get("mode")
+    actions = available_actions(kind, player)
+    if mode == "oni" and not samurai_oni_ready(player):
+        mode = "veil"  # Условия могли исчезнуть после подтверждения.
+    if mode == "veil" and is_samurai(player):
+        return next((a for a in ACTIONS[kind] if a.key == "veil" and skill_title("assassin_veil")), None)
+    return next((action for action in actions if action.key == mode), None)
+
+def on_player_start(ctx, player, target):
+    turn = ctx["turn"]
+    record = turn.get("opponent_actions", {}).get(player["id"], {})
+    if is_elemental(player) and target["action_kind"] in ("dice", "hero_attack") and not target.get("defense_only"):
+        if player["mana"] == 0:
+            target.update(defense_only=True, elemental_defense=True)
+            target["report"]["elemental_defense"] = True
+            return
+        if target["action_kind"] == "dice" and skill_title("basic"):
+            player["mana"] -= ELEMENTAL_ATTACK.cost
+            target["report"]["hero_mana_spent"] = ELEMENTAL_ATTACK.cost
+            target["elemental_basic"] = True
+            return
+    if record.get("effect_id") != "hero_action":
+        if target["action_kind"] == "dice" and not skill_title("basic"):
+            target["defense_only"] = True
+        return
+
+    choice = record["choice"]
+    mode = choice["mode"]
+    action = _selected_action(player, choice)
+    if action and action.cost <= player["mana"]:
+        player["mana"] -= action.cost
+        target["hero_action"] = action
+        if mode == "oni" and action.key == "veil":
+            target["hero_action_title"] = attack_marker(player, action) + action_title(profile_keys(player)[1], action, player)
+        target["holy_magic"] = is_holy_attack(player, action)
+        target["hero_recipient"] = choice.get("target_id", player["id"])
+        target["defense_only"] = action.support
+        target["report"]["hero_mana_spent"] = action.cost
+        return
+
+    target["defense_only"] = True
+    if not skill_title(choice.get("skill_key", mode)):
+        return
+
+    if mode == "druid_life_tree":
+        # Росток уже применён на этапе подготовки всех действий хода.
+        return
+    elif mode == "kunoichi_shadow_clone":
+        summon_shadow_clone(player, turn["number"], target["natural_roll"], target["report"])
+    elif mode == "focus":
+        target["focus"] = True
+    elif mode == "dodge":
+        player["dodge_ready"] = turn["number"] + 2
+        if target["opponent_roll"] > 3:
+            target.update(skip_comparison=True, result="полностью уклонился")
+        else:
+            target["result"] = "уклонение не удалось"
+    elif mode == "absorb" and not is_elemental(player):
+        ally = next((p for p in ctx["game"]["players"] if p["id"] == choice["target_id"]), None)
+        claimed = any(
+            p.get("absorbed", {}).get("ally_id") == choice["target_id"]
+            for p in ctx["game"]["players"]
+        )
+        if ally and ally["hp"] <= 0 and not ally.get("lionia_revive_turn") and not claimed:
+            player["absorbed"] = {
+                "ally_id": ally["id"], "talent": _bonus_kind(ally),
+                "evolved": profile_keys(ally)[0] in ("human", "slime"),
+            }
+            player["hp"] = player["max_hp"]
+            target.update(skip_comparison=True, result=f'поглощён союзник {player_label(ally)}')
+        else:
+            target["result"] = "поглощение не удалось"
+
+def modify_comparison(ctx, player, target):
+    raw = target["opponent_roll"]
+    adjusted = samurai_roll(player, raw) if target["action_kind"] in ("dice", "defense", "flower_cover", "hero_attack", "healing", "dodge", "focus") else raw
+    if adjusted != raw:
+        target["opponent_roll"] = adjusted
+        target["report"]["roll_label"] = f'🎲 {target["natural_roll"]} → {adjusted}'
+        target["report"]["samurai_steel_used"] = True
+    if (
+        profile_keys(player)[0] == "slime"
+        and ctx["game"]["phase"] == 1
+        and ctx["skill"].get("id") in ("normal_attack_f1", "normal_attack_f1_enhanced")
+        and target["opponent_roll"] < target["character_roll"]
+    ):
+        raw = target["opponent_roll"]
+        target["opponent_roll"] = min(6, raw + 1)
+        if raw != target["opponent_roll"]:
+            target["report"]["roll_label"] = f'🎲 {raw} → {target["opponent_roll"]}'
+
+def _hero_damage(player, damage, magical, *, opponent=None, versus_character=False):
+    race, kind = profile_keys(player)
+    talent = player.get("absorbed", {}).get("talent")
+    race_bonus = (150 if magical else 50) if race == "elf" else 100
+    class_bonus = 110 if kind == "mage" and magical else 125 if kind == "warrior" and not magical else 100
+    if kind == "assassin" and race != "human":
+        class_bonus = 85
+    absorption = 110 if (
+        (magical and talent in ("mage", "druid"))
+        or (not magical and talent in ("warrior", "paladin"))
+    ) else 100
+    missing_hp_bonus = (
+        100 + 50 * (player["max_hp"] - player["hp"]) // player["max_hp"]
+        if (race, kind) == ("human", "assassin") else 100
+    )
+    enemy_bonus = harpy_physical_bonus(player, magical, opponent=opponent, versus_character=versus_character)
+    debt = samurai_debt(player)
+    debt_bonus = 150 if debt == SAMURAI_DEBT_MAX else 100
+    damage += 4 * debt
+    kitsune_bonus = 100
+    if is_kitsune(player) and opponent is not None:
+        if is_samurai(opponent):
+            kitsune_bonus = 123
+        elif profile_keys(opponent)[0] == "beastfolk":
+            kitsune_bonus = 50
+    result = max(1, scale(damage, race_bonus, class_bonus, absorption, missing_hp_bonus, 100 + enemy_bonus, debt_bonus, kitsune_bonus))
+    return result + (10 if is_samurai(player) and player["hp"] == 1 else 0)
+
+def on_opponent_damage(ctx, player, target):
+    action = target.get("hero_action")
+    if action:
+        target["damage"] = attack_power(action, -target["gap"], target["opponent_roll"])
+        target["damage"] = kitsune_attack_power(player, action, target["damage"], ctx["turn"]["number"], target["report"])
+    if target["damage"] > 0:
+        magical = bool(action and action.cost) or is_elemental(player)
+        target["damage"] = _hero_damage(player, target["damage"], magical, versus_character=True)
+        target["own_attack_power"] = target["damage"]
+        if bonus := harpy_physical_bonus(player, magical, versus_character=True):
+            target["report"]["harpy_damage_bonus"] = bonus
+        if player.pop("fairy_curse_double", False):
+            target["damage"] *= 2
+            target["report"]["fairy_curse_hit"] = True
+        target["damage"] = swamp_boost_damage(player, target["damage"])
+
+def mitigate_damage(ctx, player, target, damage):
+    if damage <= 0:
+        return 0
+
+    turn = ctx["turn"]["number"]
+    if target.get("elemental_defense") and abs(target.get("gap", 0)) == 1:
+        damage = scale(damage, 90)
+        target["report"]["elemental_defense_reduction"] = True
+    _, kind = profile_keys(player)
+    if kind == "assassin":
+        if turn >= player.get("assassin_dodge_ready", 0):
+            player["assassin_dodge_ready"] = turn + 2
+            if randrange(100) < 20:
+                target["result"] = "ассасин полностью уклонился"
+                return 0
+        if randrange(100) < 25:
+            damage = scale(damage, 55)
+            target["report"]["mitigation"] = "Ассасин снизил урон на 45%."
+
+    if player.get("absorbed", {}).get("talent") == "kunoichi" and randrange(100) < 10:
+        damage = scale(damage, 50)
+        target["report"]["mitigation"] = "Поглощённая кунаичи снизила урон вдвое."
+
+    return damage
+
+def player_snapshot(player, completed_turn):
+    remaining = max(0, player.get("retribution_until", 0) - completed_turn)
+    active = player["hp"] > 0 and profile_keys(player) == ("elf", "warrior") and remaining > 0
+    return {
+        "samurai_debt": samurai_debt(player) if is_samurai(player) else None,
+        "samurai_steel": is_samurai(player) and player["hp"] == 1,
+        "retribution_level": min(5, player.get("retribution_level", 0)) if active else 0,
+        "retribution_remaining": remaining if active else 0,
+        "harpy_mana_bonus": player.get("harpy_mana_bonus", 0) if profile_keys(player)[0] == "harpy" else 0,
+        "geo_remaining": geo_remaining(player, completed_turn),
+        "swamp_boost": bool(player.get("swamp_boost")) and player["hp"] > 0,
+        "poison_remaining": poison_remaining(player, completed_turn),
+        **shadow_snapshot(player, completed_turn),
+        "shadow_clone": player.get("shadow_clone", 0) if player["hp"] > 0 else 0,
+        "life_tree_remaining": life_tree_remaining(player, completed_turn),
+        "kitsune_yin": bool(player.get("kitsune_yin")) if is_kitsune(player) else False,
+        "kitsune_yang": bool(player.get("kitsune_yang")) if is_kitsune(player) else False,
+        "neko_redirect_remaining": max(0, player.get("neko_redirect_ready", 0) - completed_turn - 1)
+        if player["hp"] > 0 and profile_keys(player) == ("beastfolk", "cleric") else 0,
+    }
+
+def receive_damage(ctx, player, target, damage, *, record_hit=True, attacker=None):
+    """Применяет уже рассчитанный урон, включая Праведный щит и защиту Лионии.
+
+    В дуэли передаётся список союзников через ctx['allies']; в бою с
+    персонажем все герои являются союзниками. Самоурон сюда не передаётся.
+    """
+    if damage <= 0 or player["hp"] <= 0:
+        return 0
+    turn = ctx["turn"]["number"]
+    allies = ctx["allies"] if "allies" in ctx else ctx["game"]["players"]
+    eligible = ctx["turn"].get("player_ids")
+    paladin = next((ally for ally in allies
+                    if ally["id"] != player["id"] and ally["hp"] > 0
+                    and (eligible is None or ally["id"] in eligible)
+                    and profile_keys(ally) == ("elf", "warrior")), None)
+    recipient = paladin if paladin is not None else player
+    if paladin is not None:
+        damage = scale(damage, 90)
+    # Ня~<3: только фактическая цель, если её не прикрыл Паладин.
+    # Переносим один раз, без цепочки перенаправлений.
+    redirected = False
+    if paladin is None and profile_keys(player) == ("beastfolk", "cleric"):
+        candidates = [ally for ally in allies if ally["id"] != player["id"] and ally["hp"] > 0
+                      and (eligible is None or ally["id"] in eligible)]
+        if candidates and turn >= player.get("neko_redirect_ready", 0) and randrange(100) < 50:
+            recipient = random_choice(candidates)
+            player["neko_redirect_ready"] = turn + 4  # три следующих хода недоступен
+            redirected = True
+            target["report"]["neko_redirected_to"] = player_label(recipient)
+            target["result"] = "Ня~&lt;3: урон перенаправлен"
+    # Мягкая шёрстка относится к тому, кто действительно получает удар.
+    damage = neko_incoming_damage(recipient, damage)
+    if life_tree_remaining(recipient, turn - 1):
+        reduced = scale(damage, 55)
+        report = ctx.setdefault("life_tree_reports", {}).setdefault(recipient["id"], {})
+        report["life_tree_absorbed"] = report.get("life_tree_absorbed", 0) + damage - reduced
+        damage = reduced
+    if is_kitsune(recipient) and (recipient.get("kitsune_yin") or recipient.get("kitsune_guard_turn") == turn):
+        reduced = scale(damage, 50)
+        report = ctx.setdefault("kitsune_reports", {}).setdefault(recipient["id"], {})
+        report["kitsune_absorbed"] = report.get("kitsune_absorbed", 0) + damage - reduced
+        damage = reduced
+    damage, mana_loss = elemental_split_damage(recipient, damage)
+    if mana_loss:
+        losses = ctx.setdefault("elemental_mana_losses", {})
+        losses[recipient["id"]] = losses.get(recipient["id"], 0) + mana_loss
+    damage = absorb_shadow_clone(ctx, recipient, damage, attacker)
+    guarded = damage >= recipient["hp"] and recipient.pop("lionia_guard", False)
+    if guarded:
+        damage = max(0, recipient["hp"] - 1)
+        if paladin is None and not redirected:
+            target["result"] = "Лиония спасла от смертельного удара"
+    # Скрытый клинок: учитываем добивающий прямой удар после защиты,
+    # но до ограничения оставшимися HP. Спасение Лионией исключает смерть.
+    if damage >= recipient["hp"] and profile_keys(recipient) == ("beastfolk", "assassin"):
+        ctx.setdefault("hidden_blades", []).append((recipient, scale(damage, 50)))
+    actual = max(0, min(recipient["hp"], damage))
+    lose_hp(recipient, actual, enemy_damage=True)
+    if (actual or mana_loss) and record_hit:
+        ctx.setdefault("damage_events", []).append((recipient["id"], actual, mana_loss))
+    if (actual or mana_loss) and record_hit and all(p["id"] != recipient["id"] for p in ctx["hits"]):
+        ctx["hits"].append(recipient)
+    if redirected:
+        target["report"]["neko_redirect_damage"] = actual
+        if mana_loss:
+            target["report"]["neko_redirect_mana"] = mana_loss
+        notes = ctx.setdefault("neko_received", {}).setdefault(recipient["id"], [])
+        notes.append(f'Ня~&lt;3 от {player_label(player)}: −{actual} HP' + (f", −{mana_loss} маны" if mana_loss else ""))
+        return 0
+    if paladin is None:
+        return actual
+
+    target["report"]["paladin_protected_by"] = player_label(paladin)
+    target["result"] = "урон принял Праведный щит"
+    absorbed = ctx.setdefault("paladin_absorptions", {}).setdefault(
+        paladin["id"], {"damage": 0, "guarded": False}
+    )
+    absorbed["damage"] += actual
+    absorbed["guarded"] |= guarded
+    if actual > 0 and paladin["hp"] > 0:
+        state = player_snapshot(paladin, turn - 1)
+        level = state["retribution_level"]
+        if not level:
+            paladin.update(retribution_level=1, retribution_until=turn + 3)
+        elif level < 5:
+            paladin.update(retribution_level=level + 1,
+                           retribution_until=paladin["retribution_until"] + 1)
+    return 0
+
+# ===== ДРУИД: ЖИЗНЬ БЕЗОТВЕТНА =====
+LIFE_TREE_COST = 8
+
+
+def life_tree_remaining(player, completed_turn):
+    race, kind = profile_keys(player)
+    if player["hp"] <= 0 or race == "harpy" or kind == "assassin":
+        return 0
+    return max(0, player.get("life_tree_until", 0) - completed_turn)
+
+
+def life_tree_target(player, recipient, number):
+    return (recipient is not None and recipient["hp"] > 0
+            and player.get("side") == recipient.get("side")
+            and profile_keys(recipient)[0] != "harpy" and profile_keys(recipient)[1] != "assassin"
+            and not life_tree_remaining(recipient, number - 1))
+
+
+def life_tree_available(game, player, number):
+    return (profile_keys(player) == ("elf", "mage") and player["hp"] > 0
+            and player["mana"] >= LIFE_TREE_COST and number >= player.get("life_tree_ready", 0)
+            and bool(skill_title("druid_life_tree"))
+            and any(life_tree_target(player, p, number) for p in game["players"]))
+
+
+def apply_life_tree(game, player, recipient, number, report):
+    if not life_tree_available(game, player, number) or not life_tree_target(player, recipient, number):
+        report["life_tree_failed"] = True
+        return False
+    player["mana"] -= LIFE_TREE_COST
+    player["life_tree_ready"] = number + 3  # два следующих хода
+    recipient["life_tree_until"] = number + 2  # ход применения и два следующих
+    report["hero_mana_spent"] = LIFE_TREE_COST
+    report["life_tree_applied"] = player_label(recipient)
+    return True
+
+
+# ===== КУНАИЧИ: ТЕНЕВОЙ ДВОЙНИК И СКРЫТЫЙ КЛИНОК =====
+SHADOW_CLONE_COST = 10
+
+
+def shadow_clone_available(player, number):
+    return (profile_keys(player) == ("beastfolk", "assassin") and player["hp"] > 0
+            and player["mana"] >= SHADOW_CLONE_COST and not player.get("shadow_clone")
+            and number >= player.get("shadow_clone_ready", 0)
+            and bool(skill_title("kunoichi_shadow_clone")))
+
+
+def summon_shadow_clone(player, number, roll, report):
+    if not shadow_clone_available(player, number):
+        return False
+    player["mana"] -= SHADOW_CLONE_COST
+    player["shadow_clone"] = min(50, 20 * ((roll + 1) // 2))
+    report["hero_mana_spent"] = SHADOW_CLONE_COST
+    report["shadow_clone_summoned"] = player["shadow_clone"]
+    return True
+
+
+def absorb_shadow_clone(ctx, recipient, damage, attacker):
+    # Только прямой удар по реальной цели после перенаправления.
+    if damage <= 0 or profile_keys(recipient) != ("beastfolk", "assassin") or not recipient.get("shadow_clone"):
+        return damage
+    percent = recipient.pop("shadow_clone")
+    number = ctx["turn"]["number"]
+    recipient["shadow_clone_ready"] = number + 3  # два следующих хода
+    fatal = damage >= recipient["hp"]
+    absorbed = damage if fatal else scale(damage, percent)
+    report = ctx.setdefault("shadow_clone_reports", {}).setdefault(recipient["id"], {})
+    report["shadow_clone_absorbed"] = absorbed
+    report["shadow_clone_saved"] = fatal
+    if not fatal and absorbed and (attacker is None or attacker["hp"] > 0) and randrange(100) < 36:
+        power = scale(absorbed, 70)
+        if power:
+            ctx.setdefault("shadow_clone_counters", []).append((recipient, power, attacker))
+    return damage - absorbed
+
+
+def resolve_shadow_clones(ctx):
+    """Ответный удар — отдельное прямое попадание Теневой магии.
+    Каждый двойник расходуется один раз, поэтому цепочка конечна.
+    """
+    game = ctx["game"]
+    reports = ctx.setdefault("shadow_clone_reports", {})
+    number = ctx["turn"]["number"]
+    while ctx.get("shadow_clone_counters"):
+        source, power, attacker = ctx["shadow_clone_counters"].pop(0)
+        report = reports[source["id"]]
+        if attacker is None:
+            actual = min(max(0, game["hp"]), power)
+            lose_hp(game, actual)
+            report["shadow_clone_counter_damage"] = actual
+            if actual:
+                shadow_apply(game, number, report)
+            continue
+        if attacker["hp"] <= 0:
+            continue
+        allies = [p for p in game["players"] if p["side"] == attacker["side"]]
+        before = {p["id"]: (p["hp"], p["mana"]) for p in allies}
+        previous = ctx.get("allies")
+        ctx["allies"] = allies
+        retaliation = {"report": {}, "result": ""}
+        try:
+            damage = mitigate_damage(ctx, attacker, retaliation, power)
+            receive_damage(ctx, attacker, retaliation, damage, record_hit=False, attacker=source)
+        finally:
+            if previous is None:
+                ctx.pop("allies", None)
+            else:
+                ctx["allies"] = previous
+        report["shadow_clone_counter_damage"] = 0
+        report["shadow_clone_counter_mana"] = 0
+        for p in allies:
+            hp, mana = before[p["id"]]
+            hp_loss, mana_loss = hp - p["hp"], mana - p["mana"]
+            if hp_loss or mana_loss:
+                report["shadow_clone_counter_damage"] += hp_loss
+                report["shadow_clone_counter_mana"] += mana_loss
+                shadow_apply(p, number, report)
+        resolve_hidden_blades(ctx, source)
+
+
+def resolve_hidden_blades(ctx, attacker=None):
+    """Разрешает ответные удары после прямого попадания, до итога хода.
+    В битве с персонажем целью служит сам персонаж; в дуэли — атакующий.
+    Нельзя атаковать уже павшего противника или образовать цепочку контратак.
+    """
+    pending = ctx.pop("hidden_blades", [])
+    if not pending:
+        return
+    reports = ctx.setdefault("hidden_blade_reports", {})
+    game = ctx["game"]
+    for fallen, power in pending:
+        report = reports.setdefault(fallen["id"], {})
+        report["hidden_blade_power"] = report.get("hidden_blade_power", 0) + power
+        if attacker is None:
+            actual = min(max(0, game["hp"]), power)
+            lose_hp(game, actual)
+            report["hidden_blade_damage"] = report.get("hidden_blade_damage", 0) + actual
+            continue
+        if attacker["hp"] <= 0:
+            continue
+        allies = [p for p in game["players"] if p["side"] == attacker["side"]]
+        before = {p["id"]: (p["hp"], p["mana"]) for p in allies}
+        previous = ctx.get("allies")
+        ctx["allies"] = allies
+        retaliation = {"report": {}, "result": ""}
+        try:
+            damage = mitigate_damage(ctx, attacker, retaliation, power)
+            receive_damage(ctx, attacker, retaliation, damage, record_hit=False, attacker=fallen)
+        finally:
+            if previous is None:
+                ctx.pop("allies", None)
+            else:
+                ctx["allies"] = previous
+            # Источник ответного удара уже пал: у встречного клинка нет живой цели.
+            ctx.pop("hidden_blades", None)
+        for p in allies:
+            hp, mana = before[p["id"]]
+            hp_loss, mana_loss = hp - p["hp"], mana - p["mana"]
+            if hp_loss or mana_loss:
+                report["hidden_blade_damage"] = report.get("hidden_blade_damage", 0) + hp_loss
+                report["hidden_blade_mana"] = report.get("hidden_blade_mana", 0) + mana_loss
+                reports.setdefault(p["id"], {}).setdefault("hidden_blade_received", []).append({
+                    "source": player_label(fallen), "hp": hp_loss, "mana": mana_loss,
+                })
+
+
+# ===== ЭЛЕМЕНТАЛЬ: ГЕО И РАСПРЕДЕЛЕНИЕ УРОНА =====
+def elemental_split_damage(player, damage):
+    """Нечётный остаток и недостающая мана переходят в HP."""
+    mana_loss = min(player["mana"], damage // 2) if is_elemental(player) else 0
+    if mana_loss:
+        player["mana"] -= mana_loss
+    return damage - mana_loss, mana_loss
+
+
+def geo_remaining(target, completed_turn):
+    return max((max(0, expiry - completed_turn) for expiry in target.get("geo_until", {}).values()), default=0)
+
+
+def elemental_geo(player, opponent, number, report, *, dealt=False, received=False, blocked=False):
+    """Гео привязано к наложившему его Элементалю и конкретной цели."""
+    if not is_elemental(player) or not (dealt or received):
+        return
+    marks = opponent.setdefault("geo_until", {})
+    # Новый эффект не даёт ману немедленно; уже действующий — +1 за сравнение.
+    if marks.get(str(player["id"]), 0) >= number and player["hp"] > 0 and not blocked:
+        report["geo_mana"] = report.get("geo_mana", 0) + restore_resource(player, "mana", 1)
+    if dealt and randrange(100) < 14:
+        marks[str(player["id"])] = number + 3
+        report["geo_applied"] = True
+
+
+def hp_lines(game, title):
+    completed = game.get("turn_number", 1) - 1
+    lines = []
+    if remaining := bleeding_remaining(game, completed):
+        lines.append(f"{escape(effect_title('bleeding'))}: {remaining} ход.")
+    if remaining := geo_remaining(game, completed):
+        lines.append(f"{escape(effect_title('geo'))}: {remaining} ход.")
+    if remaining := poison_remaining(game, completed):
+        lines.append(f"{escape(effect_title('poison'))}: {remaining} ход.")
+    lines.extend(shadow_lines(shadow_snapshot(game, completed)))
+    return lines
+
+
+# ===== БОЛОТНЫЙ МАГ: УСИЛЕНИЕ И ОТРАВЛЕНИЕ =====
+def swamp_boost_damage(player, damage):
+    return scale(damage, 100 + SWAMP_BOOST.power[0]) if player.get("swamp_boost") else damage
+
+
+def swamp_attack_result(player, opponent, number, report, *, magical, dealt):
+    # Выигрыш без фактически нанесённого урона не расходует усиление.
+    if not dealt:
+        return
+    if player.pop("swamp_boost", False):
+        report["swamp_boost_used"] = True
+    if magical and is_swamp_mage(player) and opponent["hp"] > 0:
+        if opponent.get("poison_until", 0) < number:
+            opponent["poison_started"] = number
+        opponent["poison_until"] = number + 3
+        report["poison_applied"] = True
+
+
+def poison_remaining(target, completed_turn):
+    return max(0, target.get("poison_until", 0) - completed_turn) if target["hp"] > 0 else 0
+
+
+def poison_tick(target, number, report):
+    # Ровно 2 HP и 2 маны: это самостоятельный дебафф, не прямой удар.
+    # Обновление действующего яда не пропускает очередное срабатывание.
+    if (target["hp"] <= 0 or target.get("poison_until", 0) < number
+            or target.get("poison_started", number) >= number):
+        return
+    hp = min(2, target["hp"])
+    mana = min(2, max(0, target["mana"]))
+    target["mana"] -= mana
+    lose_hp(target, hp, enemy_damage=True)
+    report["poison_hp_loss"] = hp
+    report["poison_mana_loss"] = mana
+
+
+# ===== АССАСИН: ВТОРОЙ НОЖ И ТЕНЕВАЯ МАГИЯ =====
+def is_shadow_attack(player, action):
+    return bool(action and profile_keys(player)[1] == "assassin" and action.key in ("shade", "veil", "oni"))
+
+
+def second_knife_power(player, number, action, gap, roll, *, main_power=None, opponent=None, versus_character=False):
+    """Один шанс на сравнение; не копирует одноразовые внешние усиления."""
+    if (player["hp"] <= 0 or profile_keys(player)[1] != "assassin" or is_samurai(player)
+            or number < player.get("second_knife_ready", 0) or randrange(100) >= 24):
+        return 0
+    player["second_knife_ready"] = number + 2
+    if main_power is not None:
+        return main_power
+    action = action if action and not action.support else ATTACK
+    return _hero_damage(player, attack_power(action, max(1, gap), roll), bool(action.cost),
+                        opponent=opponent, versus_character=versus_character)
+
+
+def shadow_apply(target, number, report):
+    if target["hp"] <= 0:
+        return
+    previous = shadow_snapshot(target, number - 1)["shadow_level"]
+    if target.get("shadow_applied_turn") != number:
+        target["shadow_before_turn"] = previous
+    target.update(shadow_level=min(3, previous + 1), shadow_until=number + 3, shadow_applied_turn=number)
+    report["shadow_applied"] = target["shadow_level"]
+
+
+def shadow_snapshot(target, completed_turn):
+    remaining = max(0, target.get("shadow_until", 0) - completed_turn) if target["hp"] > 0 else 0
+    return {"shadow_level": min(3, target.get("shadow_level", 0)) if remaining else 0,
+            "shadow_remaining": remaining}
+
+
+def shadow_tick(target, number, report):
+    if target["hp"] <= 0 or target.get("shadow_until", 0) < number:
+        return
+    level = (target.get("shadow_before_turn", 0) if target.get("shadow_applied_turn") == number
+             else target.get("shadow_level", 0))
+    lost = min(max(0, target["mana"]), 2 * level)
+    target["mana"] -= lost
+    if lost:
+        report["shadow_mana_loss"] = lost
+
+
+def shadow_lines(data):
+    name = escape(effect_title("shadow_magic"))
+    lines = []
+    if data.get("shadow_applied"):
+        lines.append(f'Наложено: {name} ({data["shadow_applied"]}/3)')
+    if data.get("shadow_mana_loss"):
+        lines.append(f'{name}: −{data["shadow_mana_loss"]} маны')
+    if data.get("shadow_remaining") and data.get("shadow_level"):
+        lines.append(f'{name}: {data["shadow_level"]}/3 | {data["shadow_remaining"]} ход.')
+    return lines
+
+
+# ===== ГРАЦИЯ КОШКИ =====
+def neko_incoming_damage(player, damage):
+    return scale(damage, 125) if profile_keys(player) == ("beastfolk", "cleric") else damage
+
+def neko_counter(player, actual_damage, report):
+    """Ответный урон только от реально потерянных HP при проигрыше.
+    Один бросок вероятности: 1% святая, 25% обычная, 74% ничего.
+    """
+    if actual_damage <= 0 or profile_keys(player) != ("beastfolk", "cleric"):
+        return 0
+    chance = randrange(100)
+    if chance >= 26:
+        return 0
+    holy = chance == 0
+    report["neko_counter_holy"] = holy
+    return scale(actual_damage, 25 if holy else 20)
+
+def on_damage(ctx, target):
+    target["damage"] = mitigate_damage(ctx, target["hero"], target, target["damage"])
+
+# ===== КИЦУНЕ: ИНЬ, ЯН И ЦЗЭН =====
+def is_kitsune(player):
+    return profile_keys(player) == ("beastfolk", "warrior")
+
+
+def kitsune_failed_attack(player, action, report):
+    if not is_kitsune(player) or player["hp"] <= 0 or not action:
+        return
+    mark = {"slash": "yin", "break": "yang"}.get(action.key)
+    if mark and not player.get(f"kitsune_{mark}"):
+        player[f"kitsune_{mark}"] = True
+        report["kitsune_mark_gained"] = mark
+
+
+def kitsune_attack_power(player, action, damage, number, report):
+    if not is_kitsune(player) or not action or action.key == "basic" or action.support:
+        return damage
+    yin, yang = bool(player.get("kitsune_yin")), bool(player.get("kitsune_yang"))
+    if action.key == "blade":
+        if not (yin or yang):
+            return 0
+        damage = 30 if yang else 5
+        if yin:
+            report["kitsune_zen_heal"] = restore_resource(player, "hp", player["max_hp"])
+        else:
+            loss = max(0, player["hp"] - 1)
+            lose_hp(player, loss)
+            report["kitsune_zen_loss"] = loss
+        if yin and yang and randrange(100) < 50:
+            damage = scale(damage, 150)
+            player["kitsune_guard_turn"] = number
+            report["kitsune_zen_balance"] = True
+    else:
+        damage = scale(damage, 50 if yin else 100, 150 if yang else 100)
+        if yang:
+            loss = min(max(0, player["hp"] - 1), scale(player["max_hp"], 20))
+            lose_hp(player, loss)
+            report["kitsune_yang_cost"] = loss
+    if yin or yang:
+        report["kitsune_marks_used"] = [key for key, present in (("yin", yin), ("yang", yang)) if present]
+        player.pop("kitsune_yin", None)
+        player.pop("kitsune_yang", None)
+    return damage
+
+
+def kitsune_turn_end(player, number, report, blocked=False):
+    if not is_kitsune(player):
+        return
+    if player["hp"] > 0 and player.get("kitsune_yin") and not blocked:
+        report["kitsune_mana"] = restore_resource(player, "mana", 2)
+    if lost := player.pop("kitsune_blood_loss", 0):
+        report["kitsune_blood_loss"] = lost
+    if player.get("kitsune_guard_turn", 0) <= number:
+        player.pop("kitsune_guard_turn", None)
+
+
+def on_player_end(ctx, player, target):
+    if player["hp"] <= 0:
+        return
+
+    report = target["report"]
+    if target.get("elemental_defense") and not target.get("blocked"):
+        report["elemental_defense_mana"] = restore_resource(player, "mana", 1, regeneration=True)
+    if target.get("focus"):
+        report["focus_mana"] = restore_resource(player, "mana", 4)
+
+    if profile_keys(player)[0] != "slime":
+        return
+    talent = player.get("absorbed", {}).get("talent")
+    if talent == "paladin":
+        report["absorbed_mana"] = restore_resource(player, "mana", 1)
+    if not target.get("blocked"):
+        report["racial_heal"] = restore_resource(player, "hp", 2 + (talent == "cleric"))
+
+def apply_class_support(action, recipient, gap, report, *, healer=None):
+    """Единый результат поддержки для /fight и /duel."""
+    if not action or not action.support or recipient is None or recipient["hp"] <= 0 or gap <= 0:
+        return
+    if action.boost:
+        if recipient.get("swamp_boost"):
+            report["swamp_boost_already"] = player_label(recipient)
+        else:
+            recipient["swamp_boost"] = True
+            report["swamp_boost_applied"] = player_label(recipient)
+        return
+    resource = action.healing
+    percent = action.power[min(gap, 3) - 1]
+    restored = restore_resource(recipient, resource, scale(recipient[f"max_{resource}"], percent), healer=healer)
+    if restored:
+        report["cleric_heal"] = f'{player_label(recipient)}: +{restored} {"HP" if resource == "hp" else "маны"}'
+
+
+def _late_heal(ctx, target, report):
+    action = target.get("hero_action")
+    if not action or not action.support or target["gap"] >= 0:
+        return
+    recipient = next((p for p in ctx["game"]["players"] if p["id"] == target["hero_recipient"]), None)
+    apply_class_support(action, recipient, -target["gap"], report, healer=target["hero"])
+
+def finish_turn(ctx, targets):
+    game = ctx["game"]
+    players_hit = {player["id"] for player in ctx["hits"]}
+    blocker = ctx["load_buff"]("buff_4")
+    number = ctx["turn"]["number"]
+    old_bleed = bleeding_remaining(game, number - 1)
+    if "samurai_bleed" in game:
+        game.setdefault("bleed_until", number - 1 + old_bleed)
+        game.pop("samurai_bleed", None)
+        game.pop("samurai_bleed_started", None)
+    for player, target, report in targets:
+        if player["hp"] <= 0:
+            continue
+        race, kind = profile_keys(player)
+        talent = player.get("absorbed", {}).get("talent")
+        _late_heal(ctx, target, report)
+        if report.get("damage_to_arlechino"):
+            other_hits = len(players_hit - {player["id"]})
+            bonus = (3 if (race, kind) == ("beastfolk", "assassin") else 0)
+            bonus += int(talent in ("assassin", "kunoichi"))
+            extra = min(game["hp"], bonus * other_hits)
+            if extra:
+                lose_hp(game, extra)
+                report["damage_to_arlechino"] += extra
+                report["ally_bonus_damage"] = extra
+                report["result"] = f'нанесено {report["damage_to_arlechino"]} ед.урона'
+
+            if (race, kind) == ("elf", "warrior"):
+                level = player_snapshot(player, ctx["turn"]["number"] - 1)["retribution_level"]
+                amount = sum(
+                    restore_resource(ally, "hp", 1 + level, healer=player)
+                    for ally in game["players"] if ally["id"] != player["id"] and ally["hp"] > 0
+                )
+                if amount:
+                    report["paladin_heal"] = amount
+
+            if target["natural_roll"] == 6 and apply_samurai_bleed(player, game, number, report):
+                debt = ctx["load_buff"]("buff_1")
+                if debt:
+                    gained = debt.add_debt(game)
+                    ctx["report"]["life_gains"] = ctx["report"].get("life_gains", 0) + gained
+                    report["samurai_character_debt_gain"] = gained
+
+    # Дополнительный удар после основных сравнений, до периодических эффектов.
+    for player, target, report in targets:
+        if game["hp"] <= 0 or target.get("skip_comparison"):
+            continue
+        gap = -target["gap"]
+        power = second_knife_power(player, number, target.get("hero_action"), gap, target["opponent_roll"],
+                                   main_power=target.get("own_attack_power"), versus_character=True)
+        if power:
+            # Удар из тени — собственный бонус Кунаичи, не внешнее усиление.
+            if report.get("damage_to_arlechino") and profile_keys(player) == ("beastfolk", "assassin"):
+                power += 3 * len(players_hit - {player["id"]})
+            report["second_knife_damage"] = min(game["hp"], power)
+            lose_hp(game, report["second_knife_damage"])
+            if report["second_knife_damage"]:
+                shadow_apply(game, number, report)
+
+    for player, target, report in targets:
+        kitsune_turn_end(player, number, report, blocked=target.get("blocked", False) or player.get("regen_block_until", 0) >= number)
+        report.update(ctx.get("kitsune_reports", {}).get(player["id"], {}))
+        samurai_debt_tick(player, ctx.get("samurai_debt_before", {}).get(player["id"], 0), report)
+        if profile_keys(player)[0] == "slime" and player["mana"] == 0 and player["hp"] > 1:
+            loss = min(player["hp"] - 1, scale(player["max_hp"], 10))
+            lose_hp(player, loss)
+            report["oom_damage"] = loss
+        report.update(hp=player["hp"], max_hp=player["max_hp"], mana=player["mana"], max_mana=player["max_mana"])
+        report.update(player_snapshot(player, ctx["turn"]["number"]))
+        report.update(ctx.get("hidden_blade_reports", {}).get(player["id"], {}))
+        report.update(ctx.get("shadow_clone_reports", {}).get(player["id"], {}))
+        report.update(ctx.get("life_tree_reports", {}).get(player["id"], {}))
+        if mana_loss := ctx.get("elemental_mana_losses", {}).get(player["id"]):
+            report["elemental_mana_damage"] = mana_loss
+        if received := ctx.get("neko_received", {}).get(player["id"]):
+            report["neko_received"] = list(received)
+        absorbed = ctx.get("paladin_absorptions", {}).get(player["id"])
+        if absorbed:
+            report["paladin_absorbed"] = absorbed["damage"]
+            if absorbed["guarded"]:
+                report["paladin_guarded"] = True
+        if blocker:
+            report.update(blocker.player_snapshot(player, ctx["turn"]["number"]))
+
+    poison_tick(game, ctx["turn"]["number"], ctx["report"])
+    shadow_tick(game, number, ctx["report"])
+    ctx["report"]["geo_remaining"] = geo_remaining(game, ctx["turn"]["number"])
+    if old_bleed and game["hp"] > 0:
+        wounded = min(2, game["hp"])
+        lose_hp(game, wounded)
+        ctx["report"]["samurai_bleed_damage"] = wounded
+    ctx["report"]["bleeding_remaining"] = bleeding_remaining(game, number)
+    ctx["report"]["poison_remaining"] = poison_remaining(game, ctx["turn"]["number"])
+    ctx["report"].update(shadow_snapshot(game, number))
+
+def player_lines(data, title):
+    lines = shadow_lines(data)
+    if data.get("kitsune_yin"):
+        lines.append(escape(effect_title("yin")))
+    if data.get("kitsune_yang"):
+        lines.append(escape(effect_title("yang")))
+    if mark := data.get("kitsune_mark_gained"):
+        lines.append(f"Получена метка: {escape(effect_title(mark))}")
+    if marks := data.get("kitsune_marks_used"):
+        lines.append("Израсходованы метки: " + ", ".join(escape(effect_title(mark)) for mark in marks))
+    yin_name, yang_name = escape(effect_title("yin")), escape(effect_title("yang"))
+    zen_name = escape(skill_title("kitsune_blade") or "☯ Цзэн")
+    if data.get("kitsune_zen_balance"):
+        lines.append(f"{zen_name}: абсолютный баланс — усиление урона и защита")
+    for key, label, unit in (("kitsune_mana", f"{yin_name}: +", " маны"),
+                             ("kitsune_absorbed", f"{yin_name}: поглощено ", " ед. урона"),
+                             ("kitsune_yang_cost", f"{yang_name}: −", " HP"),
+                             ("kitsune_zen_heal", f"{zen_name}: +", " HP"),
+                             ("kitsune_zen_loss", f"{zen_name}: −", " HP"),
+                             ("kitsune_blood_loss", "Духовная кровь: −", " маны")):
+        if value := data.get(key):
+            lines.append(f"{label}{value}{unit}")
+    tree_name = escape(skill_title("druid_life_tree") or "☘️ Жизнь безответна")
+    if data.get("life_tree_applied"):
+        lines.append(f'{tree_name}: защищён {data["life_tree_applied"]}')
+    if data.get("life_tree_failed"):
+        lines.append(f'{tree_name}: применение недоступно')
+    if data.get("life_tree_absorbed"):
+        lines.append(f'{tree_name}: поглощено {data["life_tree_absorbed"]} ед. урона')
+    if data.get("life_tree_remaining"):
+        lines.append(f'{tree_name}: {data["life_tree_remaining"]} ход.')
+    clone_name = escape(skill_title("kunoichi_shadow_clone") or "🐈‍⬛ Теневой двойник")
+    if data.get("shadow_clone_summoned"):
+        lines.append(f'{clone_name}: создан ({data["shadow_clone_summoned"]}% поглощения)')
+    if "shadow_clone_absorbed" in data:
+        lines.append(f'{clone_name}: поглощено {data["shadow_clone_absorbed"]} ед. урона' +
+                     (" — смертельный удар предотвращён" if data.get("shadow_clone_saved") else ""))
+    if "shadow_clone_counter_damage" in data:
+        lines.append(f'{clone_name}: ответный удар — {data["shadow_clone_counter_damage"]} ед. урона' +
+                     (f', −{data["shadow_clone_counter_mana"]} маны' if data.get("shadow_clone_counter_mana") else ""))
+    if data.get("shadow_clone"):
+        lines.append(f'{clone_name}: активен ({data["shadow_clone"]}% поглощения)')
+    if "second_knife_damage" in data:
+        name = escape(skill_title("second_knife") or "Второй нож")
+        marker = escape(effect_title("shadow_magic").split()[0])
+        name = name if name.startswith(marker) else f"{marker} {name}"
+        lines.append(f'{name}: {data["second_knife_damage"]} ед. урона' +
+                     (f', −{data["second_knife_mana"]} маны' if data.get("second_knife_mana") else ""))
+    for key, label in (
+        ("absorbed_mana", "Поглощение, мана: +"),
+        ("racial_heal", "Регенерация слайма: +"),
+        ("ally_bonus_damage", "🐈‍⬛ Удар из тени: +"),
+        ("paladin_heal", f"{escape(effect_title('retribution'))}: +"),
+        ("oom_damage", "Истощение: −"),
+        ("fairy_curse_damage", f"{escape(effect_title('fairy_curse'))}: −"),
+    ):
+        if amount := data.get(key):
+            lines.append(f"{label}{amount}")
+    if data.get("elemental_defense"):
+        lines.append("💠 Защита: накопление маны")
+    if data.get("elemental_defense_reduction"):
+        lines.append("💠 Защита: −10% входящего урона")
+    if amount := data.get("elemental_defense_mana"):
+        lines.append(f"💠 Кристаллизация: +{amount} маны")
+    if amount := data.get("elemental_mana_damage"):
+        lines.append(f"💠 Хрупкий: −{amount} маны")
+    if amount := data.get("geo_mana"):
+        lines.append(f"{escape(effect_title('geo'))}: +{amount} маны")
+    if data.get("geo_applied"):
+        lines.append(f"Наложено: {escape(effect_title('geo'))} на 3 хода")
+    if remaining := data.get("geo_remaining"):
+        lines.append(f"{escape(effect_title('geo'))}: {remaining} ход.")
+    if recipient := data.get("swamp_boost_applied"):
+        lines.append(f"🐦‍⬛ {escape(skill_title('swamp_mage_heal'))}: {recipient} — следующий успешный удар ×1,5")
+    if recipient := data.get("swamp_boost_already"):
+        lines.append(f"🐦‍⬛ {escape(skill_title('swamp_mage_heal'))}: {recipient} уже усилен")
+    if data.get("swamp_boost_used"):
+        lines.append(f"🐦‍⬛ {escape(skill_title('swamp_mage_heal'))}: урон ×1,5")
+    if data.get("swamp_boost"):
+        lines.append(f"🐦‍⬛ {escape(skill_title('swamp_mage_heal'))}: следующий успешный удар ×1,5")
+    if data.get("poison_applied"):
+        lines.append(f"Наложено: {escape(effect_title('poison'))} на 3 хода")
+    if data.get("poison_hp_loss") or data.get("poison_mana_loss"):
+        lines.append(f'{escape(effect_title("poison"))}: −{data.get("poison_hp_loss", 0)} HP, −{data.get("poison_mana_loss", 0)} маны')
+    if remaining := data.get("poison_remaining"):
+        lines.append(f"{escape(effect_title('poison'))}: {remaining} ход.")
+    if data.get("paladin_protected_by"):
+        lines.append(f'🛡️ Праведный щит: защитил {data["paladin_protected_by"]}')
+    if "paladin_absorbed" in data:
+        lines.append(f'🛡️ Праведный щит: принято −{data["paladin_absorbed"]} HP')
+    if data.get("paladin_guarded"):
+        lines.append("🦋 Лиония спасла Паладина от смертельного удара")
+    if data.get("neko_redirected_to"):
+        lines.append(f'Ня~&lt;3: {data["neko_redirected_to"]} принял −{data.get("neko_redirect_damage", 0)} HP' + (f', −{data["neko_redirect_mana"]} маны' if data.get("neko_redirect_mana") else ""))
+    lines.extend(data.get("neko_received", []))
+    if remaining := data.get("neko_redirect_remaining"):
+        lines.append(f'Ня~&lt;3: откат {remaining} ход.')
+    if data.get("neko_counter_damage"):
+        magic = escape(effect_title("holy")) if data.get("neko_counter_holy") else "обычный урон"
+        lines.append(f'🐱 Грация кошки: {data["neko_counter_damage"]} ед. ({magic})')
+    if power := data.get("hidden_blade_power"):
+        hp = data.get("hidden_blade_damage", 0)
+        mana = data.get("hidden_blade_mana", 0)
+        name = escape(skill_title("hidden_blade") or "Скрытый клинок")
+        lines.append(f"{name}: {hp} ед. урона" + (f", −{mana} маны" if mana else "")
+                     + (f" (сила удара: {power})" if hp + mana != power else ""))
+    for hit in data.get("hidden_blade_received", []):
+        name = escape(skill_title("hidden_blade") or "Скрытый клинок")
+        lines.append(f'{name} от {hit["source"]}: −{hit["hp"]} HP' + (f', −{hit["mana"]} маны' if hit["mana"] else ""))
+    if bonus := data.get("harpy_mana_bonus"):
+        lines.append(f'🐦 Мой враг: +{bonus}% к максимальной мане')
+    if bonus := data.get("harpy_damage_bonus"):
+        lines.append(f'🐦 Мой враг: +{bonus}% к физическому урону')
+    if level := data.get("retribution_level"):
+        lines.append(f'{escape(effect_title("retribution"))}: {level}/5 | осталось ходов: {data["retribution_remaining"]}')
+    lines.extend(data[key] for key in ("cleric_heal", "mitigation") if data.get(key))
+    if data.get("fairy_curse_hit"):
+        lines.append(f"{escape(effect_title('fairy_curse'))}: урон усилен.")
+    if data.get("samurai_bleed_applied"):
+        lines.append(f"Наложено: {escape(effect_title('bleeding'))} на 4 хода")
+    if data.get("samurai_debt") is not None:
+        lines.append(life_debt_line(data["samurai_debt"], SAMURAI_DEBT_MAX))
+        if data["samurai_debt"]:
+            lines.append(f"{escape(effect_title('life_debt'))}: +{4 * data['samurai_debt']} к базовому урону")
+    if change := data.get("samurai_debt_change"):
+        lines.append(f"{escape(effect_title('life_debt'))}: {change:+d} ур.")
+    if loss := data.get("samurai_debt_damage"):
+        lines.append(f"{escape(effect_title('life_debt'))}: −{loss} HP")
+    if data.get("samurai_steel") or data.get("samurai_steel_used"):
+        lines.append("🗡️ Тело — сталь клинка: +1 к кубику, +10 урона")
+    if gain := data.get("samurai_character_debt_gain"):
+        lines.append(f"{escape(effect_title('life_debt'))} персонажа: +{gain} ур.")
+    return lines
+
+def report_lines(item, title, position):
+    lines = []
+    if position == "after":
+        lines.extend(shadow_lines(item))
+        if item.get("samurai_bleed_damage"):
+            lines.append(f'{escape(effect_title("bleeding"))}: −{item["samurai_bleed_damage"]} HP')
+        if remaining := item.get("bleeding_remaining"):
+            lines.append(f"{escape(effect_title('bleeding'))}: {remaining} ход.")
+        if remaining := item.get("geo_remaining"):
+            lines.append(f"{escape(effect_title('geo'))}: {remaining} ход.")
+        if item.get("poison_hp_loss") or item.get("poison_mana_loss"):
+            lines.append(f'{escape(effect_title("poison"))}: −{item.get("poison_hp_loss", 0)} HP, −{item.get("poison_mana_loss", 0)} маны')
+        if remaining := item.get("poison_remaining"):
+            lines.append(f"{escape(effect_title('poison'))}: {remaining} ход.")
+    return lines
+
+# ==================== СОЦИАЛЬНЫЕ ПРОВЕРКИ ====================
+def social_dogmas(player):
+    return profile_keys(player) in (("elf", "mage"), ("elf", "warrior"))
+
+
+def social_immune(player):
+    return bool(player.get("social_immune")) if player.get("character") else (is_samurai(player) or is_kitsune(player))
+
+
+# Активные социальные навыки: ключ, общая группа перезарядки, описание.
+SOCIAL_ACTIONS = {
+    "social_own_wave": ("social_own_wave", "На своей волне", "+1 к своему кубику"),
+    "social_bubble": ("social_bubble", "Буль-буль!", "+1 к своему кубику"),
+    "social_magic": ("social_magic", "Магическое воздействие", "−1 к кубику соперника"),
+    "social_elegance": ("social_elegance", "Элегантность", "+1 к своему кубику"),
+    "social_direct_short": ("social_directness", "Прямолинейность — краткий ответ", "+1 к своему кубику"),
+    "social_direct_long": ("social_directness", "Прямолинейность — длинный ответ соперника", "−1 к кубику соперника"),
+    "social_milyauta": ("social_milyauta", "Миляута", "−1 к кубику соперника"),
+    "social_god_word": ("social_god_word", "Слово Господа", "+1 к своему кубику"),
+    "social_business": ("social_business", "К делу", "+1 к своему кубику"),
+    "social_kitsune_gaze": ("social_kitsune_gaze", "Взгляд красноречивее слов", "+1 к своему кубику"),
+}
+
+
+# Ключевые слова служат только поиску в меню, не активируют навыки.
+SOCIAL_KEYWORDS = {
+    "social_own_wave": ("своя волна", "отказ", "не буду", "не хочу", "не соглас", "не стану", "требован", "приказ", "принужден", "подчин", "упрям", "свобод", "своему", "протест", "ослуш", "возраж"),
+    "social_bubble": ("буль", "слайм", "давлен", "давят", "угроз", "шантаж", "запуг", "принужд", "ультиматум", "вынужд", "застав", "настаива", "страх", "агресс", "натиск"),
+    "social_magic": ("магия", "магическ", "чар", "заклин", "воздейств", "внуш", "гипноз", "очарован", "волшеб", "сознани", "контрол", "убежден", "иллюз", "манипуляц", "ослаб"),
+    "social_elegance": ("элегант", "этикет", "светск", "бесед", "бал", "комплимент", "манер", "изящ", "аристократ", "вежлив", "учтив", "прием", "дипломат", "галант", "салон"),
+    "social_direct_short": ("кратк", "коротк", "лаконич", "прямо", "по сути", "без лишних", "по существу", "четко", "однослов", "прямолинейн", "сжато"),
+    "social_direct_long": ("длинн", "многослов", "болтов", "много слов", "затяну", "монолог", "пространн", "долго", "вода", "лишние слова", "краснореч", "прямолинейн"),
+    "social_milyauta": ("миляута", "милот", "ня", "котик", "кошеч", "просьб", "прошу", "пожалуйста", "умоля", "отказ", "помоги", "жалост", "обаяни", "милый", "уговор"),
+    "social_god_word": ("господ", "бог", "вер", "религи", "молитв", "свят", "догмат", "благослов", "храм", "проповед", "писани", "грех", "покаяни", "божеств", "священ"),
+    "social_kitsune_gaze": ("взгляд", "глаз", "зрительн", "молчани", "смотр", "всматрива", "пристальн", "без слов", "выразительн", "взор"),
+    "social_business": ("к делу", "дело", "сделк", "выгод", "прибыл", "торг", "контракт", "договор", "оплат", "заплач", "награ", "вознаграж", "работ", "услуг", "предложен", "заработ", "обмен", "цена"),
+}
+
+
+def social_search_rank(item, query):
+    """Название важнее тематического совпадения; остальные навыки остаются в меню."""
+    def normalize(value):
+        return " ".join(re.findall(r"[\w]+", str(value).casefold().replace("ё", "е")))
+    text = normalize(query)
+    if not text:
+        return 0
+    title = normalize(item.get("title", ""))
+    if text in title or (title and title in text):
+        return 0
+    for word in item.get("keywords", ()):
+        term = normalize(word)
+        if term and (term in text or (len(text) >= 2 and text in term)):
+            return 1
+    return 2
+
+
+def social_selected(player, number):
+    selected = player.get("social_selected") or {}
+    return selected if selected.get("round") == number else {}
+
+
+def social_choices(player, number):
+    if player is None or player.get("character") or social_selected(player, number):
+        return []
+    race, kind = profile_keys(player)
+    keys = {"beastfolk": ("social_own_wave",), "slime": ("social_bubble",),
+            "elf": ("social_magic", "social_elegance"),
+            "harpy": ("social_direct_short", "social_direct_long")}.get(race, ())
+    if social_dogmas(player):
+        keys = ("social_god_word",)
+    elif (race, kind) == ("beastfolk", "cleric"):
+        keys += ("social_milyauta",)
+    elif (race, kind) == ("harpy", "cleric"):
+        keys += ("social_business",)
+    if is_kitsune(player):
+        keys += ("social_kitsune_gaze",)
+    cooldowns = player.get("social_cooldowns", {})
+    return [dict(key=k, mode=k, kind="social", title=skill_title(k) or SOCIAL_ACTIONS[k][1],
+                 description=SOCIAL_ACTIONS[k][2], keywords=SOCIAL_KEYWORDS[k]) for k in keys
+            if number >= cooldowns.get(SOCIAL_ACTIONS[k][0], 0)]
+
+
+def select_social_skill(player, number, key, message_id, action=""):
+    choice = next((item for item in social_choices(player, number) if item["key"] == key), None)
+    if not choice:
+        return False
+    player["social_selected"] = {"round": number, "key": key, "message_id": message_id, "action": action}
+    player.setdefault("social_cooldowns", {})[SOCIAL_ACTIONS[key][0]] = number + 2
+    return True
+
+
+def social_roll(player, raw, opponent_total):
+    """Старые одноразовые расовые навыки остаются частью сравнения."""
+    if player.get("character") or social_dogmas(player) or player.get("social_bonus_used"):
+        return raw
+    race = profile_keys(player)[0]
+    trigger = {"human": raw == 2, "slime": player.get("previous_social_loss", False),
+               "beastfolk": raw == 5, "elf": raw == opponent_total}.get(race, False)
+    if trigger:
+        player["social_bonus_used"] = True
+        return raw + 1
+    return raw
+
+
+def social_compare(a, b, raw_a, raw_b, number=1):
+    """Сравнение двух участников; эффекты применяются симметрично и не зависят от порядка."""
+    players, raw = (a, b), (raw_a, raw_b)
+    totals = list(raw)
+    notes = [[], []]
+    races = [None if p.get("character") else profile_keys(p)[0] for p in players]
+    def add(index, value, name):
+        totals[index] += value
+        notes[index].append(f"{name}: {value:+d}")
+    # Сначала старые расовые бонусы; два эльфа сравнивают одинаковую исходную ступень.
+    for i in range(2):
+        if races[i] != "elf" and social_roll(players[i], raw[i], raw[1-i]) != raw[i]:
+            add(i, 1, {"human":"Находчивость", "slime":"Буль-Бульк?", "beastfolk":"Я рискну!"}[races[i]])
+    before_elf = totals[:]
+    for i in range(2):
+        if races[i] == "elf" and social_roll(players[i], raw[i], before_elf[1-i]) != raw[i]:
+            add(i, 1, "Последнее слово")
+    for i,p in enumerate(players):
+        j = 1-i
+        if p.get("character"):
+            continue
+        race, kind = profile_keys(p)
+        selected = social_selected(p, number).get("key")
+        immune = social_immune(players[j])
+        if race == "human" and races[j] not in (None, "human", "slime"):
+            add(i, -1, "Расизм")
+        if selected not in SOCIAL_ACTIONS:
+            continue
+        name = skill_title(selected) or SOCIAL_ACTIONS[selected][1]
+        if selected in ("social_own_wave", "social_bubble", "social_god_word", "social_business", "social_kitsune_gaze"):
+            add(i, 1, name)
+        elif selected == "social_magic" and not immune and races[j] not in ("elf", "slime"):
+            add(j, -1, name)
+        elif selected == "social_elegance" and not immune and races[j] != "elf":
+            add(i, 1, name)
+        elif selected == "social_direct_short" and not immune:
+            add(i, 1, name)
+        elif selected in ("social_direct_long", "social_milyauta") and not immune:
+            add(j, -1, name)
+    return totals, notes
+
+
+def social_roll_text(raw, total, notes=()):
+    result = str(raw) if raw == total and not notes else f"{raw} → {total}"
+    return result + (f" ({'; '.join(escape(str(n)) for n in notes)})" if notes else "")

@@ -1,0 +1,472 @@
+import re
+import sqlite3
+from html import escape
+from pathlib import Path
+from telebot import types
+from contextlib import closing
+from dataclasses import dataclass
+from telebot.util import extract_command
+from telebot.apihelper import ApiTelegramException
+
+from . import heros # type: ignore
+
+OPTIONS = {
+    "rasa": ("Расы", heros.RACES),
+    "class": ("Классы", heros.CLASSES),
+}
+EFFECT_SECTIONS = {
+    "battle": ("Способности", "Боевые навыки"),
+    "social": ("Способности", "Социальные навыки"),
+    "weaknesses": ("Слабости",),
+}
+HELP_KEYS = ("wandering_light", "lionia", "regen_potion")
+
+def support_card(key):
+    section = heros.chapter("Способности", "Помощь в бою")
+    return next(
+        (item for item in section.get("children", []) if item["fields"].get("id") == key),
+        None,
+    )
+
+def support_options():
+    return [
+        (key, title)
+        for key in HELP_KEYS
+        if (title := heros.skill_title(key)) and support_card(key)
+    ]
+
+EFFECT_PAGES = {
+    "battle": ("Боевые способности", "Боевые способности для этого профиля появятся после согласования навыков."),
+    "social": ("Социальные способности", "Социальные способности появятся после согласования бонусов для /check."),
+    "weaknesses": ("Слабости", "У этого сочетания расы и класса пока нет описанных слабостей."),
+}
+
+@dataclass(frozen=True)
+class Profile:
+    race_key: str = heros.DEFAULT_RACE
+    class_key: str = heros.DEFAULT_CLASS
+
+# ==================== ХРАНЕНИЕ ПРОФИЛЕЙ ====================
+DB_PATH = Path(__file__).resolve().parent / "db" / "heros.sqlite3"
+
+def init_storage(legacy_db_path=None):
+    """Создаёт общую БД героев и один раз копирует старые анкеты."""
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    # Перенос всей старой БД вместе с зафиксированными данными WAL.
+    # Исходник остаётся резервной копией; существующую новую БД не заменяем.
+    previous = DB_PATH.parent.parent / DB_PATH.name
+    if previous.is_file() and not DB_PATH.exists():
+        temporary = DB_PATH.with_suffix(".migration.tmp")
+        temporary.unlink(missing_ok=True)
+        try:
+            with closing(sqlite3.connect(previous.as_uri() + "?mode=ro", uri=True, timeout=15)) as source:
+                with closing(sqlite3.connect(temporary, timeout=15)) as destination:
+                    source.backup(destination)
+                    if destination.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                        raise sqlite3.DatabaseError("Не удалось проверить копию базы героев")
+                    destination.execute("PRAGMA journal_mode=DELETE")
+            temporary.replace(DB_PATH)
+        finally:
+            temporary.unlink(missing_ok=True)
+    with closing(sqlite3.connect(DB_PATH, timeout=15)) as db, db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS opponent_profiles (
+                user_id INTEGER PRIMARY KEY,
+                race_key TEXT,
+                class_key TEXT
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS profile_migrations (
+                name TEXT PRIMARY KEY
+            )
+        """)
+        migration = "legacy_character_profiles_v1"
+        if db.execute(
+            "SELECT 1 FROM profile_migrations WHERE name = ?", (migration,)
+        ).fetchone():
+            return
+
+        if legacy_db_path is None:
+            return
+        legacy = Path(legacy_db_path).resolve()
+        if not legacy.is_file() or legacy == DB_PATH.resolve():
+            return
+
+        with closing(sqlite3.connect(
+            legacy.as_uri() + "?mode=ro", uri=True, timeout=15
+        )) as old_db:
+            if not old_db.execute("""
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'table' AND name = 'opponent_profiles'
+            """).fetchone():
+                return
+            rows = old_db.execute("""
+                SELECT user_id, race_key, class_key FROM opponent_profiles
+            """).fetchall()
+
+        db.executemany("""
+            INSERT OR IGNORE INTO opponent_profiles (user_id, race_key, class_key)
+            VALUES (?, ?, ?)
+        """, rows)
+        db.execute("INSERT INTO profile_migrations (name) VALUES (?)", (migration,))
+
+def get_profile(user_id):
+    with closing(sqlite3.connect(DB_PATH, timeout=15)) as db:
+        row = db.execute(
+            "SELECT race_key, class_key FROM opponent_profiles WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+
+    if row is None:
+        return Profile()
+
+    race_key, class_key = row
+    return Profile(*heros.profile_keys({"race_key": race_key, "class_key": class_key}))
+
+def _save_choice(user_id, page, key):
+    column = {"rasa": "race_key", "class": "class_key"}[page]
+
+    with closing(sqlite3.connect(DB_PATH, timeout=15)) as db, db:
+        db.execute(f"""
+            INSERT INTO opponent_profiles (user_id, {column})
+            VALUES (?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET {column} = excluded.{column}
+        """, (user_id, key))
+
+# ==================== СТАТИСТИКА ГЕРОЕВ ====================
+def record_duel_stats(db, game_id, game):
+    """Учитываем только завершённые дуэли; результат команды общий."""
+    kind = game.get("type")
+    if game.get("status") != "finished" or kind not in ("fight", "check"):
+        return
+    winner = game.get("winner_side") if kind == "fight" else game.get("winner_id")
+    draw = kind == "fight" and game.get("draw") is True
+    players = game.get("players", [])
+    field = "side" if kind == "fight" else "id"
+    if not isinstance(players, list) or not players or any(
+        not isinstance(p, dict) or type(p.get("id")) is not int or p["id"] <= 0
+        or (kind == "fight" and p.get("side") not in (1, 2)) for p in players
+    ):
+        return
+    if not draw and (winner is None or not any(p.get(field) == winner for p in players)):
+        return
+    db.executemany("""INSERT OR IGNORE INTO hero_duel_stats (game_id, user_id, kind, outcome)
+        VALUES (?, ?, ?, ?)""", (
+        (game_id, p["id"], kind, "draw" if draw else "win" if p[field] == winner else "loss")
+        for p in players if type(p.get("id")) is int and p["id"] > 0
+    ))
+
+
+def duel_statistics(user_id):
+    counts = {kind: {outcome: 0 for outcome in ("win", "loss", "draw")} for kind in ("fight", "check")}
+    with closing(sqlite3.connect(DB_PATH, timeout=15)) as db:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hero_duel_stats'").fetchone():
+            for kind, outcome, total in db.execute("""SELECT kind, outcome, COUNT(*) FROM hero_duel_stats
+                WHERE user_id=? GROUP BY kind, outcome""", (user_id,)):
+                if kind in counts and outcome in counts[kind]:
+                    counts[kind][outcome] = total
+    return counts
+
+
+def statistics_blocks(user, characters):
+    def section(label, counts):
+        win, loss, draw = (counts.get(key, 0) for key in ("win", "loss", "draw"))
+        decided = win + loss
+        ratio = f"{win / decided * 100:.1f}% / {loss / decided * 100:.1f}%" if decided else "— / —"
+        lines = [f"<b>{escape(label)}</b>", f"Всего: {decided + draw}",
+                 f"Побед: {win} | Поражений: {loss}"]
+        if draw:
+            lines.append(f"Ничьих: {draw}")
+        lines.append(f"Победы / поражения: {ratio}")
+        return "\n".join(lines)
+
+    counts = duel_statistics(user.id)
+    identity = get_profile(user.id)
+    emoji = heros.player_emoji({"race_key": identity.race_key, "class_key": identity.class_key})
+    blocks = [f"<b>Статистика героя</b>\n{emoji} {escape(display_name(user))}",
+              section("⚔️ Дуэли — битвы", counts["fight"]),
+              section("🎲 Дуэли — проверки", counts["check"])]
+    # Персонажи имеют собственные постоянные таблицы, не зависящие от истории.
+    for kind, heading in (("fight", "⚔️ Битвы с персонажами"), ("check", "🎲 Проверки с персонажами")):
+        totals = {"win": 0, "loss": 0, "draw": 0}
+        rows = []
+        unavailable = []
+        for name, values in characters:
+            if values is None:
+                unavailable.append(escape(name))
+                continue
+            value = values[kind]
+            for outcome in totals:
+                totals[outcome] += value.get(outcome, 0)
+            rows.append(section(name, value))
+        blocks.append(section(heading, totals) + ("\n<i>Только доступные данные.</i>" if unavailable else ""))
+        blocks.extend(rows)
+        if unavailable:
+            blocks.append("<i>Статистика недоступна: " + ", ".join(unavailable) + "</i>")
+        if not characters:
+            blocks.append("<i>Нет подключённых персонажей.</i>")
+    return blocks
+
+
+# ==================== КАРТОЧКИ В ЛИЧНОМ ЧАТЕ ====================
+def display_name(user):
+    name = " ".join(
+        part for part in (user.first_name, user.last_name) if part
+    ).strip()
+    return name or (user.username or "").strip() or str(user.id)
+
+def _action_counts(class_key, player=None):
+    actions = heros.available_actions(class_key, player)
+    physical = sum(not action.cost for action in actions)
+    magical = len(actions) - physical
+    healing = sum(bool(action.healing) for action in actions)
+    counts = f"Физические действия — {physical}\nМагические действия — {magical}"
+    support = []
+    if healing:
+        support.append(f"лечебные — {healing}")
+    if boosts := sum(action.boost for action in actions):
+        support.append(f"усиления — {boosts}")
+    return f"{counts} ({', '.join(support)})" if support else counts
+
+def _choice_description(key):
+    details = [
+        heros.fields(*path).get(key, "")
+        for path in EFFECT_SECTIONS.values()
+    ]
+    return "\n".join(filter(None, details)) or "Базовый вариант."
+
+def _expandable_description(text):
+    body = re.sub(r"</?blockquote\b[^>]*>", "", text, flags=re.IGNORECASE).strip()
+    return f"<blockquote expandable>{body}</blockquote>"
+
+def _button(label, page, key=None):
+    callback = f"profile:{page}"
+    if key is not None:
+        callback += f":{key}"
+    return types.InlineKeyboardButton(label, callback_data=callback)
+
+def _show_profile(profile, user, active):
+    race = heros.RACES[profile.race_key]
+    base_hp, base_mana = heros.limits(profile.race_key, profile.class_key, 1)
+    identity = active or {"race_key": profile.race_key, "class_key": profile.class_key}
+    hp = active.get("hp", base_hp) if active else base_hp
+    mana = active.get("mana", base_mana) if active else base_mana
+    name = heros.player_class_name(identity)
+    class_line = f"<b>Класс:</b> {escape(name)}\n" if name else ""
+
+    text = (
+        "<u><b>Анкета героя</b></u>\n\n"
+        f"{heros.player_emoji(identity)} <b>Имя:</b> {escape(display_name(user))}\n"
+        f"𝐇𝐏: {hp}\n"
+        f"𝐌𝐚𝐧𝐚: {mana}\n\n"
+        f"<b>Раса:</b> {escape(heros.option_name('Расы', profile.race_key, race.name))}\n"
+        f"{class_line}{_action_counts(profile.class_key, identity)}"
+    )
+    keyboard = types.InlineKeyboardMarkup()
+    keyboard.row(_button("Способности", "abilities"), _button("Слабости", "weaknesses"))
+    return text, keyboard
+
+
+def _show_effect_page(profile, page):
+    keyboard = types.InlineKeyboardMarkup()
+    if page == "abilities":
+        keyboard.row(
+            _button("Боевые", "battle"),
+            _button("Социальные", "social"),
+        )
+        if support_options():
+            keyboard.row(_button("Помощь в бою", "help"))
+        keyboard.row(_button("❰ К анкете", "me"))
+        return "<b>Способности</b>", keyboard
+
+    title, empty_text = EFFECT_PAGES[page]
+    details = heros.fields(*EFFECT_SECTIONS[page])
+    race = heros.RACES[profile.race_key]
+    character_class = heros.CLASSES[profile.class_key]
+    sources = (
+        (heros.option_name("Расы", profile.race_key, race.name), profile.race_key),
+        (heros.option_name("Классы", profile.class_key, character_class.name), profile.class_key),
+        ("Сочетание расы и класса", f"{profile.race_key}_{profile.class_key}"),
+    )
+
+    lines = [f"<b>{title}</b>"]
+    for label, key in sources:
+        if page == "social" and key == profile.race_key and heros.social_dogmas({"race_key": profile.race_key, "class_key": profile.class_key}):
+            continue
+        if page == "battle" and key == "cleric" and profile.race_key == "harpy":
+            continue  # Исцеление заменено; описание молитвы в синергии.
+        if value := details.get(key):
+            description = _expandable_description(value) if page == "battle" else value
+            lines.append(f"<b>{escape(label)}</b>\n{description}")
+
+    if page == "battle":
+        actions = ["<b>Действия класса</b>"]
+        identity = {"race_key": profile.race_key, "class_key": profile.class_key}
+        for action in heros.available_actions(profile.class_key, identity):
+            cost = f" · {action.cost} маны" if action.cost else " · физическая атака"
+            power = "/".join(map(str, action.power))
+            effect = "следующий успешный удар ×1,5" if action.boost else f"{power}%" if action.healing else power
+            marker = heros.attack_marker(identity, action)
+            title = escape(heros.action_title(profile.class_key, action, identity))
+            if heros.is_kitsune(identity) and action.key == "blade":
+                effect, cost = "5/30 урона по меткам", " · вся мана"
+            actions.append(f"{marker}{title} — {effect}{cost}")
+        if len(actions) > 1:
+            lines.append("\n".join(actions))
+
+    if len(lines) == 1:
+        lines.append(empty_text)
+
+    if page == "weaknesses":
+        keyboard.row(_button("❰ К анкете", "me"))
+    else:
+        keyboard.row(_button("❰ К способностям", "abilities"))
+
+    return "\n\n".join(lines), keyboard
+
+def _show_support_menu(profile):
+    choices = support_options()
+    if not choices:
+        text, keyboard = _show_effect_page(profile, "abilities")
+        return text, keyboard, ()
+
+    section = heros.chapter("Способности", "Помощь в бою")
+    text = "<b>Помощь в бою</b>"
+    if section.get("text"):
+        text += f"\n\n{section['text']}"
+
+    keyboard = types.InlineKeyboardMarkup()
+    for key, title in choices:
+        keyboard.row(_button(title, f"help_{key}"))
+    keyboard.row(_button("❰ К способностям", "abilities"))
+    return text, keyboard, section.get("images", ())
+
+def _show_choices(profile, page):
+    race_page = page == "rasa"
+    title = "Выбери расу" if race_page else "Выбери класс"
+    section, options = OPTIONS[page]
+    selected = profile.race_key if race_page else profile.class_key
+    lines = [f"<b>{title}</b>"]
+    keyboard = types.InlineKeyboardMarkup(row_width=2)
+    buttons = []
+
+    for key, choice in options.items():
+        if not heros.option_enabled(section, options, key):
+            continue
+        name = heros.option_name(section, key, choice.name)
+        if race_page:
+            label = f"{choice.emoji} {name}"
+            details = f"Базовая мана — {choice.base_mana}"
+        else:
+            label = name
+            details = _action_counts(key)
+
+        description = _expandable_description(f"{details}\n{_choice_description(key)}")
+        lines.append(f"<b>{escape(label)}</b>\n{description}")
+        mark = "✓ " if key == selected else ""
+        button_label = f"{mark}{name}"
+        if race_page:
+            button_label = f"{heros.category_emoji(key)} {button_label}"
+
+        buttons.append(_button(button_label, page, key))
+
+    if buttons:
+        keyboard.add(*buttons)
+    else:
+        lines.append("Доступные варианты появятся после заполнения descriptions.txt.")
+    return "\n\n".join(lines), keyboard
+
+def register(bot, show_page, answer_callback, active_hero=None, *, refresh_resources=None):
+    def render(user, page, message_id=None, current_media=False):
+        chat_id = user.id
+        profile = get_profile(chat_id)
+        images = ()
+        active = active_hero(user.id) if active_hero and page not in OPTIONS else None
+        if active:
+            profile = Profile(*heros.profile_keys(active))
+        if page == "me":
+            text, keyboard = _show_profile(profile, user, active)
+        elif page in OPTIONS:
+            text, keyboard = _show_choices(profile, page)
+        elif page == "help":
+            text, keyboard, images = _show_support_menu(profile)
+        elif page.startswith("help_"):
+            key = page.removeprefix("help_")
+            card = support_card(key)
+            title = heros.skill_title(key)
+            if not card or not title:
+                text, keyboard, images = _show_support_menu(profile)
+            else:
+                text = f"<b>{escape(title)}</b>\n\n{card['text']}"
+                images = card["images"]
+                keyboard = types.InlineKeyboardMarkup()
+                keyboard.add(_button("❰ К помощи в бою", "help"))
+        else:
+            text, keyboard = _show_effect_page(profile, page)
+
+        show_page(chat_id, message_id, text, keyboard, images, current_media=current_media)
+
+    @bot.message_handler(commands=["effects"], chat_types=["private"])
+    def command_effects(message):
+        if refresh_resources:
+            refresh_resources()
+        names = heros.fields("Эффекты")
+        descriptions = heros.fields("Эффекты", "Описания")
+        lines = ["<b>Эффекты</b>"]
+        for key, name in names.items():
+            if name:
+                body = descriptions.get(key) or "Описание пока не добавлено."
+                lines.append(_expandable_description(f"<b>{escape(heros.effect_title(key))}</b>\n{body}"))
+        if len(lines) == 1:
+            lines.append("Нет доступных эффектов.")
+        show_page(message.chat.id, None, "\n\n".join(lines), None)
+
+    @bot.message_handler(commands=["me", "rasa", "class"], chat_types=["private"])
+    def command_profile(message):
+        if refresh_resources:
+            refresh_resources()
+        render(message.from_user, extract_command(message.text))
+
+    @bot.callback_query_handler(
+        func=lambda call: bool(call.data) and call.data.startswith("profile:")
+    )
+    def callback_profile(call):
+        message = call.message
+        if (
+            message is None or message.chat.type != "private"
+            or message.chat.id != call.from_user.id
+        ):
+            answer_callback(call.id)
+            return
+
+        if refresh_resources:
+            refresh_resources()
+        _, page, *choice = call.data.split(":")
+        help_pages = tuple(f"help_{key}" for key in HELP_KEYS)
+        opens_page = not choice and page in ("me", "abilities", "help", *OPTIONS, *EFFECT_PAGES, *help_pages)
+        selects_option = page in OPTIONS and len(choice) == 1 and heros.option_enabled(
+            *OPTIONS[page], choice[0],
+        )
+        if not (opens_page or selects_option):
+            answer_callback(call.id, "Этот вариант недоступен.")
+            return
+
+        notice = None
+        if choice:
+            _save_choice(message.chat.id, page, choice[0])
+            notice = "Выбор сохранён."
+
+        if not answer_callback(call.id, notice):
+            return
+
+        try:
+            render(call.from_user, page, message.message_id, getattr(message, "content_type", "text") != "text")
+        except ApiTelegramException as error:
+            if (
+                error.error_code != 400
+                or "message is not modified" not in error.description.lower()
+            ):
+                raise

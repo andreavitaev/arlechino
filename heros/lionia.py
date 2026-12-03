@@ -1,0 +1,302 @@
+# ==================== ЛИОНИЯ ====================
+from html import unescape
+from .heros import profile_keys, sacrifice_light, skill_title, unblock_resurrected # type: ignore
+from .heros import player_label, player_emoji, is_samurai # type: ignore
+
+# ===== ПАРАМЕТРЫ =====
+DESCRIPTION = (
+    "Маленький дух. Что будет, если "
+    "отдать ему 3 блуждающих огонька?"
+)
+ROLL_VALUE = 1
+REVIVE_HP = 1
+DAMAGE_MULTIPLIER = 2
+LIGHT_COST = 3
+PROMPT = "Какую помощь попросить у Лионии?"
+
+EFFECT = {
+    "prepare_attack": 15,
+    "on_player_start": 15,
+    "player_lines": 30
+}
+
+# ===== ВАРИАНТЫ ДЕЙСТВИЯ =====
+def is_fairy(player):
+    return profile_keys(player) == ("slime", "cleric")
+
+def light_cost(player):
+    return LIGHT_COST - (profile_keys(player) == ("elf", "mage"))
+
+def is_empowered(ctx, player, target):
+    return (
+        ctx["game"]["phase"] == 2
+        and target["action_kind"] in ("dice", "hero_attack")
+        and bool(player.get("lionia_double"))
+        and (not is_samurai(player) or player.get("fairy_double"))
+    )
+
+def can_summon(game, player, light):
+    if light is None or player["hp"] <= 0 or (profile_keys(player)[0] == "harpy" or is_samurai(player)):
+        return False
+    if is_fairy(player):
+        return bool(skill_title("fairy"))
+    return (
+        game["phase"] == 2
+        and bool(skill_title("lionia"))
+        and not any(is_fairy(ally) for ally in game["players"])
+    )
+
+def light_payment(game, player, light, mode):
+    cost = light_cost(player)
+    personal = min(cost, light.level(player))
+    payment = [(player, personal)] if personal else []
+    remaining = cost - personal
+    if not remaining or mode != "double" or not is_fairy(player):
+        return payment if not remaining else None
+
+    actions = game["turn"].get("opponent_actions", {})
+    for ally in game["players"]:
+        if ally["id"] == player["id"] or ally["hp"] <= 0:
+            continue
+        action = actions.get(ally["id"], {})
+        reserve = int(
+            action.get("effect_id") == "scarlet_bind"
+            and action.get("choice", {}).get("mode") == "light"
+        )
+        count = min(remaining, max(0, light.level(ally) - reserve))
+        if count:
+            payment.append((ally, count))
+            remaining -= count
+        if not remaining:
+            return payment
+    return None
+
+def can_revive(player):
+    return player["hp"] <= 0 and player.get("lionia_revive_turn") is None
+
+def opponent_choices(game, player, load_buff):
+    light = load_buff("wandering_light")
+    if not can_summon(game, player, light):
+        return []
+
+    choices = []
+    fairy = is_fairy(player)
+    if (
+        game["phase"] == 2
+        and (fairy or not player.get("lionia_double"))
+        and light_payment(game, player, light, "double")
+    ):
+        choices.append({
+            "label": skill_title("fairy_double" if fairy else "lionia_double"),
+            "mode": "double", "reply_target": fairy,
+        })
+
+    if light.level(player) < light_cost(player):
+        return choices
+
+    kunoichi = profile_keys(player) == ("beastfolk", "assassin")
+    if kunoichi:
+        if not player.get("lionia_guard"):
+            choices.append({"label": skill_title("lionia_guard"), "mode": "guard"})
+        return choices
+
+    queued = {
+        action["choice"]["target_id"]
+        for action in game["turn"].get("opponent_actions", {}).values()
+        if action.get("effect_id") == "lionia"
+        and action["choice"]["mode"] == "revive"
+    }
+
+    for ally in game["players"]:
+        if ally["id"] in queued or not can_revive(ally) or (not fairy and (profile_keys(ally)[0] == "harpy" or is_samurai(ally))):
+            continue
+
+        tag = ally["tag"]
+        if tag.startswith("<a "):
+            tag = tag.split(">", 1)[1].removesuffix("</a>")
+
+        choices.append({
+            "label": f'{player_emoji(ally)} {skill_title("fairy_revive" if fairy else "lionia_revive")} {unescape(tag)}',
+            "mode": "revive",
+            "target_id": ally["id"]
+        })
+
+    return choices
+
+# ===== АКТИВАЦИЯ =====
+def apply_support(ctx, player, choice, report):
+    game = ctx["game"]
+    light = ctx["load_buff"]("wandering_light")
+    fairy = is_fairy(player)
+    mode = choice["mode"]
+    prefix = "fairy" if fairy else "lionia"
+    if not can_summon(game, player, light) or not skill_title(f"{prefix}_{mode}"):
+        report["lionia_failed"] = True
+        return
+
+    target_id = choice.get("target_id", player["id"])
+    recipient = next((p for p in game["players"] if p["id"] == target_id), None)
+    if recipient is None or (not fairy and (profile_keys(recipient)[0] == "harpy" or is_samurai(recipient))):
+        report["lionia_failed"] = True
+        return
+    if mode == "revive":
+        if not can_revive(recipient):
+            report["lionia_failed"] = True
+            return
+    elif mode == "double":
+        if (
+            game["phase"] != 2 or recipient is None or recipient["hp"] <= 0
+            or recipient.get("lionia_double")
+        ):
+            report["lionia_failed"] = True
+            return
+    elif mode == "guard":
+        if profile_keys(player) != ("beastfolk", "assassin") or player.get("lionia_guard"):
+            report["lionia_failed"] = True
+            return
+    else:
+        return
+
+    payment = light_payment(game, player, light, mode)
+    if payment is None:
+        report["lionia_failed"] = True
+        return
+
+    spent = borrowed = 0
+    for donor, count in payment:
+        if donor is player:
+            spent += sacrifice_light(player, light, count, report)
+        else:
+            borrowed += sum(light.remove_stack(donor) for _ in range(count))
+    report["lionia_spent"] = spent + borrowed
+    if borrowed:
+        report["fairy_borrowed_light"] = borrowed
+
+    if mode == "revive":
+        recipient["lionia_revive_turn"] = ctx["turn"]["number"] + 1
+        if fairy:
+            recipient["fairy_revive_pending"] = True
+        report["lionia_target"] = player_label(recipient)
+    elif mode == "double":
+        recipient["lionia_double"] = True
+        if fairy:
+            recipient["fairy_double"] = True
+    else:
+        player["lionia_guard"] = True
+
+def prepare_attack(ctx):
+    actions = ctx["turn"].get("opponent_actions", {})
+    selected = []
+    for player in ctx["game"]["players"]:
+        if player["id"] not in ctx["turn"]["player_ids"]:
+            continue
+        action = actions.get(player["id"], {})
+        if action.get("effect_id") == "lionia":
+            selected.append((player, action["choice"]))
+
+    reports = ctx["lionia_reports"] = {}
+    selected.sort(key=lambda item: item[1]["mode"] == "double")
+    for player, choice in selected:
+        report = reports[player["id"]] = {}
+        apply_support(ctx, player, choice, report)
+
+def on_player_start(ctx, player, target):
+    if player.pop("lionia_revived", False):
+        target["report"]["lionia_revived"] = True
+    report = ctx.get("lionia_reports", {}).get(player["id"])
+    if report:
+        target["report"].update(report)
+        if player["hp"] <= 0:
+            target.update(skip_comparison=True, result="герой пал от проклятья феи")
+
+# ===== ВОСКРЕШЕНИЕ =====
+def on_turn_start(game):
+    for player in game["players"]:
+        due = player.get("lionia_revive_turn")
+
+        if due is not None and due <= game["turn_number"]:
+            player.pop("lionia_revive_turn", None)
+            fairy_revive = player.pop("fairy_revive_pending", False)
+            if is_samurai(player) and not (fairy_revive or any(is_fairy(p) for p in game["players"])):
+                continue
+
+            if player["hp"] <= 0:
+                player["hp"] = min(
+                    REVIVE_HP, player["max_hp"]
+                )
+
+                player["lionia_revived"] = True
+                unblock_resurrected(game, player["id"])
+
+# ===== УДВОЕНИЕ УРОНА =====
+def on_opponent_damage(ctx, player, target):
+    if (
+        is_empowered(ctx, player, target)
+        and target["damage"] > 0
+        and ctx["game"]["hp"] > 0
+    ):
+        if not target["report"].get("fairy_curse_hit"):
+            target["report"]["lionia_damage_before"] = target["damage"]
+            target["damage"] *= DAMAGE_MULTIPLIER
+            target["report"]["lionia_damage_after"] = target["damage"]
+
+        player.pop("lionia_double", None)
+        target["report"]["fairy_double_used"] = bool(player.pop("fairy_double", False))
+        target["report"]["lionia_used"] = True
+
+# ===== СОХРАНЕНИЕ ПОКАЗАТЕЛЕЙ =====
+def player_snapshot(player, completed_turn):
+    return {
+        "lionia_double": bool(player.get("lionia_double")),
+        "fairy_double": bool(player.get("fairy_double")),
+        "fairy_support": is_fairy(player),
+        "lionia_guard": bool(player.get("lionia_guard")),
+        "lionia_revive_turn": player.get("lionia_revive_turn"),
+        "lionia_revived": bool(player.get("lionia_revived"))
+    }
+
+# ===== ОТОБРАЖЕНИЕ =====
+def player_lines(data, title):
+    fairy = data.get("fairy_support") or data.get("fairy_double") or data.get("fairy_double_used")
+    name = title("fairy" if fairy else "lionia")
+    lines = []
+
+    if spent := data.get("lionia_spent"):
+        lines.append(f"{name}: −{spent} накопления")
+
+    if borrowed := data.get("fairy_borrowed_light"):
+        lines.append(f"Огоньки союзников: −{borrowed} накопления")
+
+    if data.get("lionia_target"):
+        lines.append(
+            f'Воскрешение в следующем ходе: '
+            f'{data["lionia_target"]}'
+        )
+
+    if data.get("lionia_failed"):
+        lines.append(f"{name}: действие недоступно или не хватило огоньков")
+
+    if data.get("lionia_revive_turn"):
+        lines.append(f"{name}: ожидается воскрешение")
+
+    if data.get("lionia_revived"):
+        lines.append(f"{name}: воскрешён")
+
+    if data.get("lionia_double"):
+        lines.append(
+            f"{name}: следующий успешный удар "
+            f"×{DAMAGE_MULTIPLIER}"
+        )
+
+    if data.get("lionia_guard"):
+        lines.append("Лиония защитит от следующего смертельного удара.")
+
+    if data.get("lionia_used"):
+        text = f"{name}: урон ×{DAMAGE_MULTIPLIER}"
+        if "lionia_damage_before" in data and "lionia_damage_after" in data:
+            text += f' ({data["lionia_damage_before"]} → {data["lionia_damage_after"]})'
+        elif data.get("fairy_curse_hit"):
+            text += " (не складывается с проклятьем феи)"
+        lines.append(text)
+
+    return lines
