@@ -1,4 +1,5 @@
 import io
+import os
 import ast
 import json
 import random
@@ -28,7 +29,30 @@ from telebot.apihelper import ApiException, ApiTelegramException
 from requests.exceptions import RequestException
 
 import telebot
-from config import BOT_TOKEN, OWNER_ID # type: ignore
+
+# ===== КОНФИГУРАЦИЯ ЗАПУСКА =====
+def load_config():
+    """Переменные окружения имеют приоритет над необязательным config.py."""
+    token = next((value for key in ("BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "API_TOKEN")
+                  if (value := os.getenv(key, "").strip())), "")
+    owner = os.getenv("OWNER_ID", "").strip()
+    if not token or not owner:
+        try:
+            import config
+        except ModuleNotFoundError as error:
+            if error.name != "config":
+                raise
+        else:
+            token = token or str(getattr(config, "BOT_TOKEN", "") or "").strip()
+            owner = owner or str(getattr(config, "OWNER_ID", "") or "").strip()
+    if not token:
+        raise SystemExit("Не задан BOT_TOKEN: укажи токен в переменных окружения или config.py.")
+    if not owner.isascii() or not owner.isdecimal() or int(owner) <= 0:
+        raise SystemExit("Не задан корректный OWNER_ID: укажи числовой Telegram ID владельца.")
+    return token, int(owner)
+
+
+BOT_TOKEN, OWNER_ID = load_config()
 
 ROOT_DIR = Path(__file__).resolve().parent
 
@@ -590,7 +614,7 @@ def premiumize_keyboard(markup, stickers=None):
 
     rows = []
     changed = False
-    for row in markup.keyboard:
+    for row in markup.inline_keyboard:
         buttons = []
         for button in row:
             match = _PREMIUM_EMOJI_PATTERN.match(button.text)
@@ -608,7 +632,7 @@ def premiumize_keyboard(markup, stickers=None):
 
     if changed:
         markup = copy(markup)
-        markup.keyboard = rows
+        markup.inline_keyboard = rows
     return markup
 
 def premium_telegram_method(bot, method, field, channel_ids):
@@ -1570,7 +1594,7 @@ def register_character_events(bot, characters, game_characters, session_lock, re
             markup = getattr(message, "reply_markup", None)
             if not markup:
                 return
-            for row in markup.keyboard:
+            for row in markup.inline_keyboard:
                 for button in row:
                     data = getattr(button, "callback_data", "") or ""
                     if duels and data.startswith("duel:skill:"):
@@ -1810,6 +1834,7 @@ def main():
         module.register(
             bot, load_optional_module, reload_between_games,
             telegram_ui=ui, channel_module=channel_modules.get(key), channel_ids=channel_ids,
+            owner_id=OWNER_ID,
             hero_module=heros if heroes_enabled else None,
             profile_module=profiles, hero_media_module=hero_media,
             session_lock=session_lock,

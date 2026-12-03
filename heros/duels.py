@@ -1035,7 +1035,7 @@ def capture_skill_message(message):
     markup = getattr(message, 'reply_markup', None)
     if user is None or not via or via.id != _bot_id or not markup:
         return
-    for row in markup.keyboard:
+    for row in markup.inline_keyboard:
         for button in row:
             data = getattr(button, 'callback_data', '') or ''
             if not data.startswith('duel:skill:'):

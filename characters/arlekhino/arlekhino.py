@@ -15,11 +15,11 @@ from html import escape, unescape
 from requests.exceptions import RequestException
 from telebot.apihelper import ApiException, ApiTelegramException
 
-from config import OWNER_ID # type: ignore
 # Система героев подключается через main.py, если доступна.
 
 # ==================== ИНИЦИАЛИЗАЦИЯ ====================
 bot = None
+OWNER_ID = None  # Передаётся из main.py при регистрации.
 load_optional_module = None
 ui = None
 channel_mod = None
@@ -2360,7 +2360,7 @@ def capture_skill_message(message):
             else ("skill:apply:",)
         )
 
-        for row in markup.keyboard:
+        for row in markup.inline_keyboard:
             for button in row:
                 data = getattr(button, "callback_data", "") or ""
 
@@ -5119,16 +5119,17 @@ def cleanup_channel_service(message):
 
 # ==================== ПОДКЛЮЧЕНИЕ К MAIN ====================
 def register(bot_instance, module_loader, reload_changed_modules, *,
-             telegram_ui, channel_module, channel_ids,
+             telegram_ui, channel_module, channel_ids, owner_id,
              hero_module=None, profile_module=None, hero_media_module=None,
              session_lock=None, other_hero_busy=None):
-    global bot, load_optional_module, ui, channel_mod, authorized_channels
+    global bot, load_optional_module, ui, channel_mod, authorized_channels, OWNER_ID
     global hero_combat, opponent_profiles, hero_media, player_label, GAME_LOCK, hero_busy
 
     if bot is not None:
         raise RuntimeError("Арлекино уже подключена")
 
     bot = bot_instance
+    OWNER_ID = owner_id
     load_optional_module = module_loader
     ui = telegram_ui
     channel_mod = channel_module
