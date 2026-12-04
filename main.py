@@ -1,0 +1,2018 @@
+import io
+import os
+import ast
+import json
+import random
+import secrets
+import sqlite3
+import re
+import time
+import sys
+import queue
+import logging
+import traceback
+import threading
+import importlib
+import importlib.util
+from collections import deque
+from contextlib import closing
+from urllib.parse import unquote, urlparse
+from pathlib import Path
+from hashlib import blake2s
+from datetime import datetime
+from html import escape, unescape
+from copy import copy
+from functools import wraps, lru_cache
+from inspect import signature
+from telebot import types
+from telebot.apihelper import ApiException, ApiTelegramException
+from requests.exceptions import RequestException
+
+import telebot
+
+# ===== КОНФИГУРАЦИЯ ЗАПУСКА =====
+def load_config():
+    """Переменные окружения имеют приоритет над необязательным config.py."""
+    token = next((value for key in ("BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "API_TOKEN")
+                  if (value := os.getenv(key, "").strip())), "")
+    owner = os.getenv("OWNER_ID", "").strip()
+    if not token or not owner:
+        try:
+            import config
+        except ModuleNotFoundError as error:
+            if error.name != "config":
+                raise
+        else:
+            token = token or str(getattr(config, "BOT_TOKEN", "") or "").strip()
+            owner = owner or str(getattr(config, "OWNER_ID", "") or "").strip()
+    if not token:
+        raise SystemExit("Не задан BOT_TOKEN: укажи токен в переменных окружения или config.py.")
+    if not owner.isascii() or not owner.isdecimal() or int(owner) <= 0:
+        raise SystemExit("Не задан корректный OWNER_ID: укажи числовой Telegram ID владельца.")
+    return token, int(owner)
+
+
+BOT_TOKEN, OWNER_ID = load_config()
+
+ROOT_DIR = Path(__file__).resolve().parent
+
+# ===== ЗАГРУЗКА И HOT RELOAD МОДУЛЕЙ =====
+_HOT_RELOAD_STAMPS = {}
+
+def load_optional_module(name, *, refresh=False):
+    parts = name.split(".")
+    path = ROOT_DIR.joinpath(*parts).with_suffix(".py")
+    reloadable = (
+        (len(parts) == 4 and parts[0] == "characters"
+         and (parts[2] in ("skills", "buffs_debuffs") or parts[2:] == ["data", "media"]))
+        or (len(parts) == 3 and parts[0] == "characters" and parts[2] == "weapon")
+        or name in ("heros.lionia", "heros.wandering_light", "heros.db.media")
+    )
+
+    if not reloadable:
+        if not path.is_file():
+            return None
+        try:
+            return importlib.import_module(name)
+        except Exception as error:
+            print(f"Ошибка подключения {name}: {type(error).__name__}: {error}")
+            return None
+
+    old_module = sys.modules.get(name)
+    # Игровые функции только читают опубликованную версию. Новые файлы и изменения подключаются исключительно при refresh=True.
+    if not refresh or not path.is_file():
+        return old_module
+
+    parent, _, attribute = name.rpartition(".")
+    try:
+        source = path.read_bytes()
+        stamp = blake2s(source).digest()
+        if stamp == _HOT_RELOAD_STAMPS.get(name):
+            return old_module
+        # Не повторяем уведомление для одного и того же ошибочного содержимого.
+        _HOT_RELOAD_STAMPS[name] = stamp
+        code = compile(source, str(path), "exec")
+        package = importlib.import_module(parent)
+        spec = importlib.util.spec_from_file_location(name, path)
+        new_module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = new_module
+        try:
+            exec(code, new_module.__dict__)
+
+            # Проверка контракта конкретного типа модуля.
+            dictionaries, functions = (), ()
+            if name == "heros.db.media":
+                dictionaries, functions = ("HERO_THUMBNAILS",), ("hero_thumbnail",)
+            elif parts[-2:] == ["data", "media"]:
+                dictionaries = ("SOCIAL_THUMBNAILS", "FIGHT_THUMBNAILS",
+                                "CHANNEL_AVATARS", "FIGHT_TURN_MEDIA",
+                                "PHASE_TRANSITION_MEDIA", "FIRST_ATTACK_AUDIO", "RESULT_MEDIA")
+                functions = ("pick_first_attack_audio", "pick_report_media")
+                if not isinstance(getattr(new_module, "CHECK_MEDIA", None), (list, tuple)):
+                    raise ValueError("Некорректный CHECK_MEDIA")
+            elif len(parts) == 4 and parts[2] == "skills":
+                dictionaries, functions = ("SKILL",), ("calculate_damage",)
+                if not new_module.SKILL:
+                    raise ValueError("Пустой SKILL")
+                variants = getattr(new_module, "VARIANTS", {})
+                if not isinstance(variants, dict) or not all(isinstance(v, dict) for v in variants.values()):
+                    raise ValueError("Некорректный VARIANTS")
+            elif len(parts) == 4 and attribute.startswith("socbuff_"):
+                dictionaries = ("SKILL",)
+                if not new_module.SKILL.get("passive"):
+                    functions = ("calculate_bonus",)
+            else:
+                dictionaries = ("EFFECT",)
+
+            # Сохраняем ранее существовавшие словари и публичные функции:
+            # вызовы из ядра и других навыков не должны потерять свой интерфейс.
+            if old_module is not None:
+                dictionaries += tuple(
+                    key for key, value in vars(old_module).items()
+                    if key in ("SKILL", "EFFECT", "VARIANTS", "INLINE_THUMB_KEYS")
+                    and isinstance(value, dict)
+                )
+                functions += tuple(
+                    key for key, value in vars(old_module).items()
+                    if not key.startswith("_") and callable(value)
+                    and getattr(value, "__module__", None) == name
+                )
+            for key in dictionaries:
+                if not isinstance(getattr(new_module, key, None), dict):
+                    raise ValueError(f"Отсутствует словарь {key}")
+            for key in functions:
+                if not callable(getattr(new_module, key, None)):
+                    raise ValueError(f"Отсутствует функция {key}")
+
+        except Exception:
+            if old_module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = old_module
+            raise
+
+        setattr(package, attribute, new_module)
+        if old_module is not None:
+            print(f"[Hot Reload] Модуль {name} обновлён.")
+        return new_module
+
+    except Exception as error:
+        print(f"[Hot Reload] Ошибка подключения {name}: {type(error).__name__}: {error}")
+        return old_module
+
+def refresh_modules(names):
+    """Загружает новые и обновляет изменённые модули на безопасной границе."""
+    changed = False
+    for name in sorted(set(names) | set(_HOT_RELOAD_STAMPS)):
+        previous = sys.modules.get(name)
+        current = load_optional_module(name, refresh=True)
+        changed |= current is not previous
+    return changed
+
+# ==================== СЛУЖЕБНЫЕ УВЕДОМЛЕНИЯ ВЛАДЕЛЬЦУ ====================
+_ORIGINAL_STDOUT = sys.stdout
+_OWNER_QUEUE = queue.Queue(maxsize=200)
+_UNSENT_LOG = ROOT_DIR / "unsent_notifications.log"
+
+def _backup_notification(text, is_error):
+    """Сохраняет сообщение, если Telegram недоступен."""
+    try:
+        _UNSENT_LOG.parent.mkdir(parents=True, exist_ok=True)
+
+        with _UNSENT_LOG.open("a", encoding="utf-8") as file:
+            file.write(
+                f'[{datetime.now().isoformat(timespec="seconds")}] '
+                f'{"ERROR" if is_error else "INFO"}\n'
+                f'{text}\n\n'
+            )
+    except OSError:
+        pass
+
+def owner_notice(text, is_error=False):
+    """Передаёт уведомление на отправку в личный чат."""
+    text = str(text).replace(BOT_TOKEN, "[BOT_TOKEN]").strip()
+
+    if not text:
+        return
+
+    try:
+        _OWNER_QUEUE.put_nowait((is_error, text))
+    except queue.Full:
+        _backup_notification(text, is_error)
+
+def _owner_sender(bot):
+    """Отправляет уведомления, не задерживая обработку команд."""
+    while True:
+        is_error, text = _OWNER_QUEUE.get()
+
+        try:
+            if is_error:
+                document = io.BytesIO(text.encode("utf-8"))
+                document.name = (
+                    "bot_error_"
+                    + datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                    + ".txt"
+                )
+
+                bot.send_document(
+                    OWNER_ID,
+                    document,
+                    caption="Ошибка бота",
+                    disable_notification=True
+                )
+
+            else:
+                for start in range(0, len(text), 3800):
+                    bot.send_message(
+                        OWNER_ID,
+                        text[start:start + 3800],
+                        parse_mode=None,
+                        disable_notification=True
+                    )
+
+        except Exception:
+            _backup_notification(text, is_error)
+
+        finally:
+            _OWNER_QUEUE.task_done()
+
+class _OwnerLogHandler(logging.Handler):
+    """Перенаправляет журналы Python и TeleBot владельцу."""
+
+    def emit(self, record):
+        if threading.current_thread().name == "BotOwnerSender":
+            return
+
+        try:
+            owner_notice(
+                self.format(record),
+                record.levelno >= logging.ERROR
+            )
+        except Exception:
+            pass
+
+class _OwnerStream:
+    """Перехватывает обычные print() и стандартный вывод."""
+    encoding = "utf-8"
+
+    def __init__(self, error=False):
+        self.error = error
+        self.buffers = {}
+        self.lock = threading.Lock()
+
+    def write(self, text):
+        if not text:
+            return 0
+
+        tid = threading.get_ident()
+
+        with self.lock:
+            combined = self.buffers.get(tid, "") + str(text)
+            lines = combined.split("\n")
+            self.buffers[tid] = lines.pop()[-40000:]
+
+        for line in lines:
+            if not line.strip():
+                continue
+
+            is_error = self.error or any(
+                marker in line.casefold()
+                for marker in (
+                    "ошиб", "не удалось", "error",
+                    "exception", "traceback", "⚠"
+                )
+            )
+
+            if is_error and sys.exc_info()[0] is not None:
+                line += "\n\n" + traceback.format_exc()
+
+            owner_notice(line, is_error)
+
+        return len(text)
+
+    def flush(self):
+        tid = threading.get_ident()
+
+        with self.lock:
+            line = self.buffers.pop(tid, "")
+
+        if line.strip():
+            owner_notice(line, self.error)
+
+    def isatty(self):
+        return False
+
+def setup_owner_notifications(bot):
+    """Настраивает отправку логов владельцу вместо терминала."""
+    handler = _OwnerLogHandler()
+
+    handler.setFormatter(logging.Formatter(
+        "%(asctime)s %(levelname)s %(name)s: %(message)s"
+    ))
+
+    root = logging.getLogger()
+    root.handlers.clear()
+    root.addHandler(handler)
+    root.setLevel(logging.INFO)
+
+    telebot.logger.handlers.clear()
+    telebot.logger.addHandler(handler)
+    telebot.logger.propagate = False
+    telebot.logger.setLevel(logging.WARNING)
+
+    sys.stdout = _OwnerStream()
+    sys.stderr = _OwnerStream(error=True)
+
+    def _uncaught(exc_type, exc_value, exc_tb):
+        owner_notice(
+            "".join(traceback.format_exception(
+                exc_type, exc_value, exc_tb
+            )),
+            True
+        )
+
+    sys.excepthook = _uncaught
+
+    def _thread_exception(args):
+        _uncaught(
+            args.exc_type,
+            args.exc_value,
+            args.exc_traceback
+        )
+
+    threading.excepthook = _thread_exception
+
+    threading.Thread(
+        target=_owner_sender,
+        args=(bot,),
+        name="BotOwnerSender",
+        daemon=True
+    ).start()
+
+# ==================== ОБЩАЯ ПРОВЕРКА КАНАЛОВ ====================
+def register_channels(bot, channel_modules, bot_id):
+    """Проверяет каналы персонажей и поддерживает общий список разрешённых ID."""
+    configured = set()
+    for module in channel_modules:
+        channel_id = module.CHANNEL_ID
+        if type(channel_id) is not int or channel_id >= 0:
+            raise ValueError("Некорректный CHANNEL_ID персонажа")
+        if channel_id in configured:
+            raise ValueError(f"Повторяющийся CHANNEL_ID: {channel_id}")
+        configured.add(channel_id)
+
+    authorized = set()
+
+    def validate(channel_id):
+        authorized.discard(channel_id)
+        try:
+            if bot.get_chat(channel_id).type != "channel":
+                print(f"Ошибка проверки канала {channel_id}: указан не канал.")
+                return
+            owner = bot.get_chat_member(channel_id, OWNER_ID)
+            member = bot.get_chat_member(channel_id, bot_id)
+            if owner.status != "creator":
+                print(f"Ошибка проверки канала {channel_id}: OWNER_ID не владелец.")
+                return
+            if member.status != "administrator" or not (
+                getattr(member, "can_change_info", False)
+                and getattr(member, "can_delete_messages", False)
+            ):
+                print(f"Ошибка проверки канала {channel_id}: нужны права изменения канала и удаления сообщений.")
+                return
+        except (ApiException, RequestException) as error:
+            print(f"Ошибка проверки канала {channel_id}: {type(error).__name__}")
+            return
+        authorized.add(channel_id)
+
+    def check_channel(update):
+        if not configured:
+            return
+        channel_id = update.chat.id
+        status = update.new_chat_member.status
+        if channel_id in configured:
+            if status in ("member", "administrator"):
+                validate(channel_id)
+            else:
+                authorized.discard(channel_id)
+            return
+        if status in ("member", "administrator"):
+            try:
+                bot.leave_chat(channel_id)
+                print(f"Бот покинул посторонний канал {channel_id}")
+            except (ApiException, RequestException) as error:
+                print(f"Ошибка выхода из канала {channel_id}: {type(error).__name__}")
+
+    for channel_id in configured:
+        validate(channel_id)
+    bot.my_chat_member_handler(func=lambda update: update.chat.type == "channel")(check_channel)
+    return authorized
+
+# ==================== ОБЩЕЕ ОФОРМЛЕНИЕ TELEGRAM ====================
+# ===== PREMIUM-ТИЗАЦИЯ =====
+PREMIUM_EMOJI_IDS = { # словарь premium-эмодзи
+    # персонаж
+    "⚔️": "5215687969343581426", # атаки
+    "🎭": "5213061175935281780", # маска
+    "❤️‍🔥": "5213421798569321677", # дебафф
+    "🐦‍🔥": "5211166863429513620", # фаза 2
+    "🪶": "5213249304092780512", # фаза 1
+    "👑": "5213443007117831786", # король
+    "🔘": "5213213303676905020", # баффы
+    "🔪": "5210808530013042004", # коса (обычная)
+    "🪓": "5211027332826971093", # гильотина (усиленная)
+    "♨️": "5213213303676905020", # дебаффы
+    "🌺": "5215564982955060162",
+                # прочее
+    "🎖️": "5213189741486319545", # титулы
+    "❤️": "5213249304092780512",
+    "🎇": "5213029036695007032",
+    "🧧": "5210942189395295692",
+    "👸": "5213089625798650625", # высокомерие
+    "🧸": "5212947823158405379", # отец
+    "🕸️": "5213276937912362360", # ловушка
+    "🧐": "5213451287814780180", # опыт
+    "👁️": "5269336809564833095", # белая дева
+    "💢": "5213451287814780180", # боевая арли
+    "🧿": "5210940355444255325",
+    "💺": "5210855396696172602", # об арли
+    # элементы стихий
+    "🔥": "5210704308336636546", # огонь
+    "💫": "5217634689040299466", # святая магия
+    "🪨": "5224455853020591211", # земля
+    "🐈‍⬛": "5217812479211514997", # теневая магия
+    # герои
+    "👤": "5217919191968951314", # человек
+    "🧝": "5217909841825146021", # эльфийка
+    "🟢": "5217674305818636067", # слайм
+    "🐾": "5217773060001674500", # неко
+    "🐦": "5222091808531592670", # гарпия
+    #           синергии героев и святая магия
+    "🌿": "5215476253225698511", # друид
+    "🛡️": "5215332221497419870", # паладин
+    "🥷": "5215692968685514784", # кунаичи
+    "🐱": "5224229319265529067", # неко
+    "🐦‍⬛": "5224210236725832770", # болотный маг
+    "🗡️": "5217532065091729385", # самурай
+    "🧭": "5219879947618790759", # путник    
+    "🔵": "5215486664226418578", # слаймолетта
+    "💠": "5224440489922571003", # элементаль
+    "🦋": "5215726727128463793", # Фея|Лиония    
+    "🦊": "5226505196665876620", # Кицуне
+    #           эффекты
+    "☘️": "5229017653749795676", # Древо жизни
+    "⚪️": "5228887387391702297", # Инь
+    "⚫️": "5226654691592549592", # Ян
+    "☯": "5229164593170916476", # Цзэн
+    "✨": "5217516796482989428", # огонёк
+    "🪬": "5219726853509527248", # проклятье феи
+    "🩸": "5220215199881015741", # кровотечение
+    "⚕️": "5224427123984345613", # воздаяние
+    "🧃": "5224430220655765478", # зелье регенерации
+    "🫟": "5224597123084888836", # отравление
+    #           атаки
+    "🌘": "5228887387391702297", # Восходящая луна
+    "🌒": "5226654691592549592", # Нисходящая луна
+    "👹": "5224383285253155172", # последний они - закат
+    # технические
+    "👁️‍🗨️": "5210940355444255325", # ХХХ
+    "🎲": "",
+    "⚠️": "5213048686170387941",
+    "⏱️": "5213120794376317416",
+    "⏳": "5213331505471859696",
+    "▶": "5447181973544008180",
+    "◀": "5447389832781264371",
+}
+
+_PREMIUM_OWNER = False
+_PREMIUM_NEXT_CHECK = 0.0
+_PREMIUM_LOCK = threading.Lock()
+_PREMIUM_STICKERS_LOCK = threading.Lock()
+_PREMIUM_STICKERS = None
+_PREMIUM_STICKERS_NEXT_CHECK = 0.0
+_PREMIUM_WARNED = set()
+_PREMIUM_EMOJI_LOOKUP = {
+    emoji.replace("\ufe0f", "").replace("\ufe0e", ""): emoji_id
+    for emoji, emoji_id in PREMIUM_EMOJI_IDS.items()
+    if re.fullmatch(r"[0-9]+", emoji_id)
+}
+_PREMIUM_EMOJI_PATTERN = re.compile(
+    r"(?<!\u200d)(?:"
+    + "|".join(
+        "[\ufe0e\ufe0f]?".join(map(re.escape, emoji))
+        for emoji in sorted(_PREMIUM_EMOJI_LOOKUP, key=len, reverse=True)
+    )
+    + r")[\ufe0e\ufe0f]?(?![\ufe0e\ufe0f\u200d\u20e3\U0001f3fb-\U0001f3ff])"
+) if _PREMIUM_EMOJI_LOOKUP else re.compile(r"(?!)")
+_PREMIUM_HTML_PARTS = re.compile(r'''(<(?:[^<>"']|"[^"]*"|'[^']*')+>)''')
+_PREMIUM_HTML_TAG = re.compile(r"<\s*(/?)\s*([\w-]+)", re.IGNORECASE)
+_PREMIUM_TAGS = re.compile(r"</?tg-emoji\b[^>]*>", re.IGNORECASE)
+
+def premium_emoji_enabled(bot, channel_ids):
+    global _PREMIUM_OWNER, _PREMIUM_NEXT_CHECK
+
+    if not channel_ids:
+        return False
+
+    with _PREMIUM_LOCK:
+        now = time.monotonic()
+        if now < _PREMIUM_NEXT_CHECK:
+            return _PREMIUM_OWNER
+        _PREMIUM_NEXT_CHECK = now + 60
+
+    unavailable = False
+    for channel_id in sorted(channel_ids.copy()):
+        try:
+            member = bot.get_chat_member(channel_id, OWNER_ID)
+        except (ApiException, RequestException):
+            unavailable = True
+            continue
+        if member.status != "creator":
+            continue
+
+        with _PREMIUM_LOCK:
+            _PREMIUM_OWNER = bool(getattr(member.user, "is_premium", False))
+            _PREMIUM_NEXT_CHECK = time.monotonic() + 300
+            return _PREMIUM_OWNER
+
+    with _PREMIUM_LOCK:
+        if not unavailable:
+            _PREMIUM_OWNER = False
+        return _PREMIUM_OWNER
+
+def premium_emoji_id(emoji):
+    key = emoji.replace("\ufe0f", "").replace("\ufe0e", "")
+    return _PREMIUM_EMOJI_LOOKUP[key]
+
+def premium_emoji_stickers(bot):
+    """Проверяем ID и получаем штатные символы заменителей у Telegram."""
+    global _PREMIUM_STICKERS, _PREMIUM_STICKERS_NEXT_CHECK
+    with _PREMIUM_STICKERS_LOCK:
+        now = time.monotonic()
+        if now < _PREMIUM_STICKERS_NEXT_CHECK:
+            return _PREMIUM_STICKERS
+        _PREMIUM_STICKERS_NEXT_CHECK = now + 60
+        lookup = getattr(bot, "get_custom_emoji_stickers", None)
+        if not lookup:
+            return _PREMIUM_STICKERS
+        ids = sorted(set(_PREMIUM_EMOJI_LOOKUP.values()))
+        try:
+            stickers = lookup(ids) if ids else []
+        except (ApiException, RequestException) as error:
+            premium_warning("Проверка ID эмодзи", error)
+            return _PREMIUM_STICKERS
+        _PREMIUM_STICKERS = {
+            str(sticker.custom_emoji_id): getattr(sticker, "emoji", None)
+            for sticker in stickers if getattr(sticker, "custom_emoji_id", None)
+        }
+        missing = set(ids) - _PREMIUM_STICKERS.keys()
+        if missing:
+            premium_warning("Не найдены premium-эмодзи: " + ", ".join(sorted(missing)))
+        _PREMIUM_STICKERS_NEXT_CHECK = time.monotonic() + 3600
+        return _PREMIUM_STICKERS
+
+
+def premium_warning(message, error=None):
+    # Не пишем в журнал токен, текст сообщения или URL запроса.
+    detail = getattr(error, "description", type(error).__name__) if error else ""
+    key = (message, detail)
+    if key not in _PREMIUM_WARNED:
+        if len(_PREMIUM_WARNED) >= 100:
+            _PREMIUM_WARNED.clear()
+        _PREMIUM_WARNED.add(key)
+        print(f"Premium-эмодзи: {message}" + (f" — {detail}" if detail else ""))
+
+
+def premiumize_html_text(text, stickers=None):
+    def replace_emoji(match):
+        original = match[0]
+        emoji_id = premium_emoji_id(original)
+        if stickers is not None and emoji_id not in stickers:
+            return original
+        fallback = (stickers or {}).get(emoji_id) or original
+        return f'<tg-emoji emoji-id="{emoji_id}">{escape(fallback)}</tg-emoji>'
+
+    parts = _PREMIUM_HTML_PARTS.split(text)
+    protected = 0
+
+    for index, part in enumerate(parts):
+        if index % 2:
+            tag = _PREMIUM_HTML_TAG.match(part)
+            if tag and tag[2].lower() in ("tg-emoji", "code", "pre"):
+                protected += -1 if tag[1] else 1
+        elif not protected:
+            parts[index] = _PREMIUM_EMOJI_PATTERN.sub(
+                replace_emoji,
+                part
+            )
+
+    return "".join(parts)
+
+def premiumize_keyboard(markup, stickers=None):
+    if not isinstance(markup, types.InlineKeyboardMarkup):
+        return markup
+
+    rows = []
+    changed = False
+    for row in (markup.inline_keyboard if hasattr(markup, "inline_keyboard") else markup.keyboard):
+        buttons = []
+        for button in row:
+            match = _PREMIUM_EMOJI_PATTERN.match(button.text)
+            if match and hasattr(button, "icon_custom_emoji_id") and not button.icon_custom_emoji_id:
+                emoji_id = premium_emoji_id(match[0])
+                if stickers is not None and emoji_id not in stickers:
+                    buttons.append(button)
+                    continue
+                button = copy(button)
+                button.icon_custom_emoji_id = emoji_id
+                button.text = button.text[match.end():].lstrip() or "\u3164"
+                changed = True
+            buttons.append(button)
+        rows.append(buttons)
+
+    if changed:
+        markup = copy(markup)
+        if hasattr(markup, "inline_keyboard"):
+            markup.inline_keyboard = rows
+        else:
+            markup.keyboard = rows
+    return markup
+
+def premium_telegram_method(bot, method, field, channel_ids):
+    parameters = signature(method)
+    entities_field = "entities" if field == "text" else "caption_entities"
+
+    @wraps(method)
+    def send(*args, **kwargs):
+        bound = parameters.bind(*args, **kwargs)
+        values = bound.arguments
+        text = values.get(field)
+        markup = values.get("reply_markup")
+        parse_mode = values.get("parse_mode")
+        if parse_mode is None:
+            parse_mode = bot.parse_mode
+
+        is_html = (
+            isinstance(text, str)
+            and not values.get(entities_field)
+            and str(parse_mode).upper() == "HTML"
+        )
+        plain = _PREMIUM_TAGS.sub("", text) if is_html else text
+        # Сначала проверяем, нужна ли подстановка. Не обращаемся к API
+        # для сообщений без эмодзи или без права на их использование.
+        converted = premiumize_html_text(text) if is_html else text
+        keyboard = premiumize_keyboard(markup)
+        if converted == plain and keyboard is markup:
+            if plain != text:
+                values[field] = plain
+            return method(*bound.args, **bound.kwargs)
+        if not premium_emoji_enabled(bot, channel_ids):
+            premium_warning("Не подтверждён доступ владельца к premium-эмодзи")
+            if plain != text:
+                values[field] = plain
+            return method(*bound.args, **bound.kwargs)
+
+        stickers = premium_emoji_stickers(bot)
+        converted = premiumize_html_text(text, stickers) if is_html else text
+        keyboard = premiumize_keyboard(markup, stickers)
+        text_changed = converted != plain
+        keyboard_changed = keyboard is not markup
+        if is_html:
+            values[field] = converted
+        if keyboard_changed:
+            values["reply_markup"] = keyboard
+
+        try:
+            result = method(*bound.args, **bound.kwargs)
+        except ApiTelegramException as error:
+            if error.error_code != 400 or "message is not modified" in error.description.lower():
+                raise
+            if not (text_changed or keyboard_changed):
+                raise
+            premium_warning(f"{method.__name__}: отказ Telegram", error)
+            # Ошибка кнопки не должна лишать премиум-эмодзи весь текст.
+            if keyboard_changed and text_changed:
+                values["reply_markup"] = markup
+                try:
+                    return method(*bound.args, **bound.kwargs)
+                except ApiTelegramException as retry_error:
+                    if retry_error.error_code != 400 or "message is not modified" in retry_error.description.lower():
+                        raise
+                    premium_warning(f"{method.__name__}: отказ без premium-кнопок", retry_error)
+                    # И наоборот: сохраняем кнопки, если ошибка в тексте.
+                    values[field] = plain
+                    values["reply_markup"] = keyboard
+                    try:
+                        return method(*bound.args, **bound.kwargs)
+                    except ApiTelegramException as retry_error:
+                        if retry_error.error_code != 400 or "message is not modified" in retry_error.description.lower():
+                            raise
+            if is_html:
+                values[field] = plain
+            if keyboard_changed:
+                values["reply_markup"] = markup
+            return method(*bound.args, **bound.kwargs)
+        # Telegram иногда принимает запрос, но удаляет custom_emoji из результата.
+        if text_changed and result is not True and result is not None:
+            entities = getattr(result, entities_field, None)
+            expected = set(re.findall(r'<tg-emoji\s+emoji-id="([0-9]+)"', converted))
+            accepted = {str(getattr(entity, "custom_emoji_id", "")) for entity in entities or ()
+                        if getattr(entity, "type", None) == "custom_emoji"}
+            if missing := expected - accepted:
+                premium_warning(f"{method.__name__}: Telegram не вернул custom_emoji ID " + ", ".join(sorted(missing)))
+        return result
+
+    return send
+
+def setup_premium(bot, channel_ids):
+    """Подключает обработку премиум-эмодзи к общему экземпляру бота."""
+    for method_name, text_field in (
+        ("send_message", "text"),
+        ("edit_message_text", "text"),
+        ("edit_message_caption", "caption"),
+        ("edit_message_reply_markup", None),
+        ("send_photo", "caption"),
+        ("send_video", "caption"),
+        ("send_audio", "caption"),
+        ("send_animation", "caption"),
+        ("send_document", "caption"),
+    ):
+        setattr(
+            bot, method_name,
+            premium_telegram_method(bot, getattr(bot, method_name), text_field, channel_ids)
+        )
+
+# ===== РАЗБИЕНИЕ ДЛИННОГО HTML-ТЕКСТА =====
+def split_about_text(text, first_limit=3900):
+    parts = []
+    current = []
+    tags = []
+    length = 0
+    limit = first_limit
+
+    for index, part in enumerate(_PREMIUM_HTML_PARTS.split(text)):
+        if index % 2:
+            current.append(part)
+            tag = _PREMIUM_HTML_TAG.match(part)
+            if tag:
+                name = tag[2].lower()
+                if tag[1]:
+                    if tags and tags[-1][0] == name:
+                        tags.pop()
+                elif not part.endswith("/>"):
+                    tags.append((name, part))
+            continue
+
+        tokens = re.findall(
+            r"&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);"
+            r"|[^&\s]{1,512}|\s{1,512}|&",
+            part
+        )
+        for token in tokens:
+            width = len(unescape(token).encode("utf-16-le")) // 2
+            if length + width > limit:
+                closing_tags = "".join(f"</{name}>" for name, _ in reversed(tags))
+                parts.append("".join(current) + closing_tags)
+                current = [opening for _, opening in tags]
+                length = 0
+                limit = 3900
+
+            current.append(token)
+            length += width
+
+    closing_tags = "".join(f"</{name}>" for name, _ in reversed(tags))
+    parts.append("".join(current) + closing_tags)
+    return parts
+
+# ==================== ОБЩАЯ СИСТЕМА МЕДИА И АНКЕТ ====================
+# Формат текстовых вложений: HTTPS или ("тип", "file_id").
+_MEDIA_TEXT = re.compile(r"""\(\s*["'][^\r\n()]*\)|https://[^\s,\]{}"'<>]+""")
+
+class TelegramUI:
+    """Общие функции отправки и состояние страниц для одного экземпляра бота."""
+    SEND_METHODS = {
+        "photo": "send_photo",
+        "animation": "send_animation",
+        "video": "send_video",
+        "audio": "send_audio",
+    }
+
+    def __init__(self, bot):
+        self.bot = bot
+        self.image_messages = {}
+        self.replaced_messages = deque(maxlen=128)
+        self.about_lock = threading.Lock()
+        self.catalog_texts = {}
+
+    # ===== РАСПОЗНАВАНИЕ И ВЫБОР МЕДИА =====
+    def media_kind(self, url):
+        for part in reversed(unquote(urlparse(url).path).lower().split("/")):
+            if part.endswith(".gif"):
+                return "animation"
+            if part.endswith((".mp4", ".m4v")):
+                return "video"
+            if part.endswith((".jpg", ".jpeg", ".png", ".webp")):
+                return "photo"
+            if part.endswith((".mp3", ".m4a")):
+                return "audio"
+        return "photo"
+
+    def parse_asset(self, value):
+        if isinstance(value, str):
+            url = value.strip()
+            if url.startswith("https://"):
+                try:
+                    return self.media_kind(url), url
+                except ValueError:
+                    return None
+
+        if isinstance(value, (tuple, list)) and len(value) == 2:
+            kind, source = value
+            if isinstance(kind, str) and kind in self.SEND_METHODS and isinstance(source, str):
+                source = source.strip()
+                if source.startswith("https://") or re.fullmatch(r"[A-Za-z0-9_-]+", source):
+                    return kind, source
+
+        return None
+
+    def parse_text_assets(self, text):
+        assets = []
+        for match in _MEDIA_TEXT.finditer(text):
+            token = match.group()
+            if token.startswith("("):
+                try:
+                    token = ast.literal_eval(token)
+                except (SyntaxError, ValueError):
+                    continue
+
+            if asset := self.parse_asset(token):
+                assets.append(asset)
+
+        return assets[:10]
+
+    def choose_asset(self, pool):
+        assets = [asset for value in pool if (asset := self.parse_asset(value))]
+        return random.choice(assets) if assets else None
+
+    # ===== ЧТЕНИЕ И РАЗБОР ТЕКСТОВЫХ КАТАЛОГОВ =====
+    @staticmethod
+    def read_text(path):
+        path = Path(path)
+
+        try:
+            return path.read_text(encoding="utf-8-sig").strip()
+
+        except FileNotFoundError:
+            return ""
+
+        except (OSError, UnicodeError) as error:
+            print(f"Ошибка чтения {path}: {error}")
+            return ""
+
+    def refresh_catalogs(self, paths):
+        """Обновляет снимки игровых текстов между ходами."""
+        changed = False
+        for path in paths:
+            path = Path(path)
+            try:
+                content = path.read_text(encoding="utf-8-sig").strip()
+            except FileNotFoundError:
+                # Не убираем действующий каталог из-за временной замены файла.
+                content = self.catalog_texts.get(path, "")
+            except (OSError, UnicodeError) as error:
+                print(f"Ошибка чтения {path}: {error}")
+                content = self.catalog_texts.get(path, "")
+            if self.catalog_texts.get(path) != content:
+                self.catalog_texts[path] = content
+                changed = True
+        return changed
+
+    def read_catalog_text(self, path):
+        path = Path(path)
+        if path in self.catalog_texts:
+            return self.catalog_texts[path]
+        return self.read_text(path)
+
+    @lru_cache(maxsize=8)
+    def parse_categories(self, content):
+        """Разбирает разделы карточек и вложения без обязательных отступов."""
+        if not content:
+            return []
+
+        categories = []
+        current = None
+        current_field = None
+
+        for line in content.splitlines():
+            stripped = line.strip()
+
+            if (
+                stripped.startswith("[")
+                and stripped.endswith("]")
+                and len(stripped) > 2
+            ):
+                current = {
+                    "title": stripped[1:-1].strip(),
+                    "fields": {}
+                }
+
+                categories.append(current)
+                current_field = None
+                continue
+
+            if current is None:
+                continue
+
+            match = re.fullmatch(
+                r"([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*",
+                stripped
+            )
+
+            if match:
+                current_field = match.group(1).lower()
+                current["fields"][current_field] = []
+                continue
+
+            if current_field is not None:
+                current["fields"][current_field].append(line)
+
+        result = []
+        entries = {}
+
+        for category in categories:
+            titles = re.split(r"\s+/\s*|\s*/\s+", category["title"])
+            if len(titles) > 3 or not all(titles):
+                continue
+
+            fields = {
+                key: "\n".join(lines).strip()
+                for key, lines in category["fields"].items()
+            }
+            images = self.parse_text_assets(fields.get("images", ""))
+
+            children = result
+            path = ()
+            for title in titles:
+                key = blake2s(
+                    title.casefold().encode("utf-8"), digest_size=6
+                ).hexdigest()
+                path += (key,)
+                entry = entries.get(path)
+                if entry is None:
+                    entry = {
+                        "title": title, "key": key,
+                        "text": "", "images": [], "fields": {}, "children": []
+                    }
+                    entries[path] = entry
+                    children.append(entry)
+                children = entry["children"]
+
+            entry.update(text=fields.get("text", ""), images=images[:10], fields=fields)
+
+        return result
+
+    # ===== ОТПРАВКА МЕДИА =====
+    def send_asset(self, chat_id, asset, thread_id, **kwargs):
+        kind, source = asset
+        sender = getattr(self.bot, self.SEND_METHODS[kind])
+        return sender(chat_id, source, message_thread_id=thread_id, **kwargs)
+
+    def send_reply(self, chat_id, asset, thread_id, message_id):
+        return self.send_asset(
+            chat_id, asset, thread_id,
+            reply_parameters=types.ReplyParameters(message_id=message_id)
+        )
+
+    # ===== ОТЛОЖЕННАЯ ОТПРАВКА МЕДИА =====
+    def publish_pending(self, db_path, delivered, reported_errors):
+        with closing(sqlite3.connect(db_path, timeout=15)) as db:
+            pending = db.execute("""
+                SELECT game_id, chat_id, thread_id, message_id,
+                       json_extract(payload, '$.pending_media')
+                FROM game_results
+                WHERE message_id IS NOT NULL
+                  AND json_type(payload, '$.pending_media') = 'array'
+                ORDER BY rowid
+            """).fetchall()
+
+        for game_id, chat_id, thread_id, message_id, asset_json in pending:
+            if game_id not in delivered:
+                try:
+                    self.send_reply(chat_id, json.loads(asset_json), thread_id, message_id)
+                except (ApiException, RequestException) as error:
+                    code = getattr(error, "error_code", None)
+                    if game_id not in reported_errors:
+                        detail = f"Telegram {code}" if code else type(error).__name__
+                        print(f"Ошибка медиа итога {game_id}: {detail}")
+                        reported_errors.add(game_id)
+                    if code == 429:
+                        return
+                    if code != 400:
+                        continue
+                delivered.add(game_id)
+
+            with closing(sqlite3.connect(db_path, timeout=15)) as db, db:
+                db.execute("""
+                    UPDATE game_results
+                    SET payload = json_remove(payload, '$.pending_media')
+                    WHERE game_id = ?
+                """, (game_id,))
+            delivered.discard(game_id)
+            reported_errors.discard(game_id)
+
+    # ===== СООБЩЕНИЯ И СТРАНИЦЫ АНКЕТ =====
+    def send_or_edit(self, chat_id, text, message_id=None, reply_markup=None):
+        if message_id is None:
+            return self.bot.send_message(
+                chat_id,
+                text,
+                reply_markup=reply_markup
+            )
+
+        return self.bot.edit_message_text(
+            text=text,
+            chat_id=chat_id,
+            message_id=message_id,
+            reply_markup=reply_markup
+        )
+
+    def clear_about_images(self, chat_id, message_id):
+        """Удаляет дополнительные сообщения предыдущей страницы анкеты."""
+
+        key = (chat_id, message_id)
+        image_ids = self.image_messages.pop(key, [])
+
+        for image_id in image_ids:
+            try:
+                self.bot.delete_message(chat_id, image_id)
+            except ApiTelegramException as error:
+                print(f"Не удалось удалить изображение: {error}")
+
+    def send_media_bundle(self, chat_id, urls, text=None, keyboard=None, thread_id=None):
+        """Прикрепляет сообщение управления к одному медиа."""
+
+        assets = [asset for value in urls if (asset := self.parse_asset(value))][:10]
+
+        sent_ids = []
+        control = None
+        caption_mode = False
+        extra_assets = list(assets)
+        failed_assets = set()
+
+        def send_one(asset, **kwargs):
+            return self.send_asset(chat_id, asset, thread_id, **kwargs)
+
+        if text is not None and len(text) <= 1024:
+            for index, asset in enumerate(assets):
+                try:
+                    control = send_one(
+                        asset,
+                        caption=text,
+                        reply_markup=keyboard
+                    )
+
+                    sent_ids.append(control.message_id)
+                    caption_mode = True
+                    extra_assets.pop(index)
+                    break
+
+                except (ApiException, RequestException) as error:
+                    failed_assets.add(asset)
+                    print(f"Ошибка стартового медиа: {type(error).__name__}")
+
+        if text is not None and control is None:
+            control = self.bot.send_message(
+                chat_id,
+                text,
+                reply_markup=keyboard,
+                message_thread_id=thread_id
+            )
+
+        extra_assets = [asset for asset in extra_assets if asset not in failed_assets]
+        album = [asset for asset in extra_assets if asset[0] in ("photo", "video")]
+        separate_assets = [asset for asset in extra_assets if asset[0] in ("animation", "audio")]
+
+        if len(album) > 1:
+            try:
+                group = self.bot.send_media_group(
+                    chat_id,
+                    [
+                        types.InputMediaVideo(source)
+                        if kind == "video"
+                        else types.InputMediaPhoto(source)
+                        for kind, source in album
+                    ],
+                    message_thread_id=thread_id
+                )
+
+                sent_ids.extend(
+                    message.message_id for message in group
+                )
+                album = []
+
+            except (ApiException, RequestException) as error:
+                print(f"Ошибка отправки альбома: {type(error).__name__}")
+
+        for asset in album + separate_assets:
+            try:
+                sent = send_one(asset)
+                sent_ids.append(sent.message_id)
+
+            except (ApiException, RequestException) as error:
+                print(f"Ошибка дополнительного медиа: {type(error).__name__}")
+
+        return sent_ids, control, caption_mode
+
+    def show_about_page(self, chat_id, message_id, text, keyboard, urls=(), current_media=False):
+        urls = [asset for item in urls if (asset := self.parse_asset(item))]
+        single_media = len(urls) == 1
+        parts = split_about_text(text, first_limit=1024 if single_media else 3900)
+        control = None
+
+        if single_media:
+            try:
+                control = self.send_asset(
+                    chat_id, urls[0], None,
+                    caption=parts[0], reply_markup=keyboard
+                )
+            except (ApiException, RequestException) as error:
+                print(f"Ошибка вложения анкеты: {type(error).__name__}")
+                parts = split_about_text(text)
+
+        attached = control is not None
+        if control is None:
+            control = self.send_or_edit(
+                chat_id, parts[0],
+                message_id=None if current_media else message_id,
+                reply_markup=keyboard
+            )
+
+        control_id = control.message_id
+        if message_id is not None:
+            self.clear_about_images(chat_id, message_id)
+            if message_id != control_id:
+                self.replaced_messages.append((chat_id, message_id))
+                try:
+                    self.bot.delete_message(chat_id, message_id)
+                except ApiTelegramException as error:
+                    print(f"Не удалось удалить предыдущую страницу анкеты: {error}")
+
+        key = (chat_id, control_id)
+        for part in parts[1:]:
+            sent = self.bot.send_message(
+                chat_id, part,
+                reply_parameters=types.ReplyParameters(message_id=control_id)
+            )
+            self.image_messages.setdefault(key, []).append(sent.message_id)
+
+        if urls and not attached:
+            media_ids, _, _ = self.send_media_bundle(chat_id, urls)
+            if media_ids:
+                self.image_messages.setdefault(key, []).extend(media_ids)
+
+        return control
+
+    def answer_about_callback(self, call_id, *args, **kwargs):
+        try:
+            self.bot.answer_callback_query(call_id, *args, **kwargs)
+        except ApiTelegramException as error:
+            reason = error.description.lower()
+            if error.error_code == 400 and (
+                "query is too old" in reason or "query id is invalid" in reason
+                or "query_id_invalid" in reason
+            ):
+                return False
+            raise
+        return True
+
+    def show_hero_page(self, chat_id, message_id, text, keyboard, images=(), current_media=False):
+        with self.about_lock:
+            if (chat_id, message_id) in self.replaced_messages:
+                return
+            return self.show_about_page(chat_id, message_id, text, keyboard, images, current_media)
+
+# ==================== ОБЩИЕ КОМАНДЫ TELEGRAM ====================
+def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=False, game_characters=None, refresh_resources=None, duels=None, profiles=None):
+    """Регистрирует общие команды один раз для всего бота."""
+    game_characters = game_characters or {}
+    pending_selection = {}
+    selection_lock = threading.Lock()
+
+    def send_help(chat_id, message_id=None):
+        text = (
+            "<u>👁️‍🗨️ХХХ: Чем я могу быть вам полезен?</u>\n\n"
+            "<b>В личном чате:</b>\n"
+            "/help — список команд"
+        )
+        if characters or profiles:
+            text += "\n/about — анкеты персонажей"
+        if heroes_enabled:
+            text += (
+                "\n                            <b>Для вас:</b>\n"
+                "/me — ваш персонаж/анкета героя\n"
+                "/rasa — выбрать расу герою\n"
+                "/class — выбрать класс герою\n"
+                "/effects — список эффектов"
+            )
+        if profiles:
+            text += "\n/stat — статистика героя"
+        if game_characters or duels or profiles:
+            text += "\n\n<b>В группах и темах:</b>"
+            if profiles:
+                text += "\n/stat — статистика героя"
+        if game_characters:
+            text += (
+                "\n"
+                "/fight — начать бой\n"
+                "/check — социальная проверка\n"
+                "/hp — показатели боя"
+            )
+
+        if duels:
+            text += "\n/duel — вызвать героя на дуэль ответом на его сообщение"
+            if not game_characters:
+                text += "\n/hp — показатели боя"
+
+        if chat_id == OWNER_ID:
+            text += (
+                "\n\n<b>Для владельца</b>\n"
+                "/file_id — показать ID файла. Отправь команду ответом на медиа."
+            )
+
+        ui.send_or_edit(chat_id, text, message_id=message_id)
+
+    def command_start(message):
+        if message.chat.type != "private":
+            return
+
+        text = read_start()
+
+        if not text:
+            return
+
+        keyboard = types.InlineKeyboardMarkup()
+        keyboard.add(
+            types.InlineKeyboardButton(
+                "Открыть список команд",
+                callback_data="open_help"
+            )
+        )
+
+        bot.send_message(
+            message.chat.id,
+            text,
+            reply_markup=keyboard
+        )
+
+    def command_help(message):
+        if message.chat.type != "private":
+            return
+
+        send_help(message.chat.id)
+
+    def character_menu_label(key, module):
+        if key == "arlekhino":
+            return "🪶 Арлекино"
+        return f"{getattr(module, 'CHARACTER_EMOJI', '🎭')} {module.character_name() or key}"
+
+    def stat_page(user, selected=None):
+        character_counts = []
+        for key, module in characters.items():
+            if selected is not None and key != selected:
+                continue
+            name = character_menu_label(key, module)
+            values = None
+            if key in game_characters and callable(getattr(module, "hero_statistics", None)):
+                try:
+                    values = module.hero_statistics(user.id)
+                except (sqlite3.Error, OSError) as error:
+                    print(f"Ошибка статистики персонажа {key}: {error}")
+            character_counts.append((name, values))
+        try:
+            blocks = profiles.statistics_blocks(user, character_counts,
+                selected=character_counts[0] if selected is not None and character_counts else None)
+        except (sqlite3.Error, OSError) as error:
+            print(f"Ошибка статистики героя: {error}")
+            blocks = ["Не удалось прочитать статистику героя."]
+        keyboard = types.InlineKeyboardMarkup()
+        if selected is None:
+            for key, module in characters.items():
+                keyboard.add(types.InlineKeyboardButton(character_menu_label(key, module),
+                    callback_data=f"stat_page:{user.id}:{key}"))
+        else:
+            keyboard.add(types.InlineKeyboardButton("❰ К общей статистике", callback_data=f"stat_page:{user.id}:all"))
+        return "\n\n".join(blocks), keyboard if selected is not None or characters else None
+
+    def command_stat(message):
+        user = getattr(message, "from_user", None)
+        if (user is None or user.is_bot or getattr(message, "sender_chat", None) is not None
+                or getattr(message, "forward_origin", None)):
+            return
+        text, keyboard = stat_page(user)
+        thread_id = getattr(message, "message_thread_id", None) if getattr(message, "is_topic_message", False) else None
+        parts = split_about_text(text)
+        for i, part in enumerate(parts):
+            bot.send_message(message.chat.id, part, message_thread_id=thread_id,
+                             reply_markup=keyboard if i == len(parts)-1 else None)
+
+    def callback_stat(call):
+        _, uid, selected = call.data.split(":", 2)
+        if not call.message or uid != str(call.from_user.id):
+            ui.answer_about_callback(call.id, "Это статистика другого героя.")
+            return
+        if selected != "all" and selected not in characters:
+            ui.answer_about_callback(call.id, "Персонаж недоступен.")
+            return
+        if not ui.answer_about_callback(call.id):
+            return
+        text, keyboard = stat_page(call.from_user, None if selected == "all" else selected)
+        try:
+            ui.send_or_edit(call.message.chat.id, text, call.message.message_id, keyboard)
+        except ApiTelegramException as error:
+            if error.error_code != 400 or "message is not modified" not in error.description.lower():
+                raise
+
+    def command_file_id(message):
+        sender = getattr(message, "from_user", None)
+        if (
+            sender is None or sender.id != OWNER_ID
+            or getattr(message, "sender_chat", None) is not None
+        ):
+            return
+
+        source = getattr(message, "reply_to_message", None)
+        kind = getattr(source, "content_type", None)
+        photos = getattr(source, "photo", None)
+        animation = getattr(source, "animation", None)
+
+        if photos:
+            kind = "photo"
+            media = max(photos, key=lambda photo: photo.width * photo.height)
+        elif animation:
+            kind = "animation"
+            media = animation
+        elif kind in ("audio", "video", "document", "voice", "video_note", "sticker"):
+            media = getattr(source, kind, None)
+        else:
+            media = None
+
+        file_id = getattr(media, "file_id", None)
+        if file_id:
+            code = escape(file_id)
+            text = f'Тип <code>{kind}</code>\n<code>{code}</code>'
+            if kind in ui.SEND_METHODS:
+                text += f'\n\nДля <code>media.py</code>\n<code>("{kind}", "{code}")</code>'
+        else:
+            text = "Ответь командой <code>/file_id</code> на сообщение с файлом."
+
+        bot.send_message(
+            message.chat.id,
+            text,
+            parse_mode="HTML",
+            message_thread_id=(
+                getattr(message, "message_thread_id", None)
+                if getattr(message, "is_topic_message", False) else None
+            ),
+            reply_parameters=types.ReplyParameters(message_id=message.message_id)
+        )
+
+    def callback_help(call):
+        bot.answer_callback_query(call.id)
+
+        if call.message and call.message.chat.type == "private":
+            send_help(
+                call.message.chat.id,
+                message_id=call.message.message_id
+            )
+
+    # ===== ВЫБОР ПЕРСОНАЖА И МАРШРУТИЗАЦИЯ КОМАНД =====
+    def available_game_characters():
+        return {
+            key: module for key, module in game_characters.items()
+            if module.channel_mod is not None
+            and module.channel_mod.CHANNEL_ID in module.authorized_channels
+        }
+
+    def select_character(message, action, options):
+        user = getattr(message, "from_user", None)
+        if user is None or user.is_bot or not options:
+            return
+        thread_id = (
+            getattr(message, "message_thread_id", None)
+            if getattr(message, "is_topic_message", False) else None
+        )
+        prompt = {
+            "fight": "Кого ты хочешь вызвать на бой?",
+            "check": "С кем ты хочешь провести социальную проверку?",
+        }[action]
+        with selection_lock:
+            now = time.monotonic()
+            for token, data in list(pending_selection.items()):
+                if now - data["created"] > 600:
+                    pending_selection.pop(token, None)
+            while len(pending_selection) >= 300:
+                pending_selection.pop(next(iter(pending_selection)))
+            token = secrets.token_hex(8)
+            keyboard = types.InlineKeyboardMarkup()
+            for index, module in enumerate(options.values()):
+                keyboard.add(types.InlineKeyboardButton(
+                    module.character_name(), callback_data=f"character:select:{token}:{index}"
+                ))
+            keyboard.add(types.InlineKeyboardButton(
+                "Отменить", callback_data=f"character:select:{token}:cancel"
+            ))
+            sent = bot.send_message(
+                message.chat.id, prompt, reply_markup=keyboard,
+                message_thread_id=thread_id
+            )
+            pending_selection[token] = {
+                "created": now, "action": action, "message": message,
+                "menu_id": sent.message_id, "options": tuple(options),
+            }
+
+    def callback_character(call):
+        _, _, token, choice = call.data.split(":", 3)
+        with selection_lock:
+            data = pending_selection.get(token)
+            if data is None or time.monotonic() - data["created"] > 600:
+                pending_selection.pop(token, None)
+                bot.answer_callback_query(call.id, "Меню устарело. Вызови команду снова.")
+                return
+            original = data["message"]
+            if (
+                call.from_user.id != original.from_user.id or call.message is None
+                or call.message.chat.id != original.chat.id
+                or call.message.message_id != data["menu_id"]
+            ):
+                bot.answer_callback_query(call.id, "Выбрать персонажа может только инициатор.")
+                return
+            action = data["action"]
+            options = available_game_characters()
+            module = None
+            if choice != "cancel":
+                if not choice.isdecimal() or int(choice) >= len(data["options"]):
+                    bot.answer_callback_query(call.id, "Неизвестный персонаж.")
+                    return
+                module = options.get(data["options"][int(choice)])
+                if module is None:
+                    bot.answer_callback_query(call.id, "Персонаж больше недоступен.")
+                    return
+            pending_selection.pop(token, None)
+        if not ui.answer_about_callback(call.id):
+            return
+        try:
+            bot.edit_message_reply_markup(
+                chat_id=original.chat.id, message_id=data["menu_id"], reply_markup=None
+            )
+        except ApiTelegramException:
+            pass
+        if module is not None:
+            if refresh_resources:
+                refresh_resources()
+            getattr(module, f"command_{action}")(original)
+
+    # ===== ОБЩАЯ АНКЕТА ПЕРСОНАЖЕЙ =====
+    developer_path = ROOT_DIR / "heros" / "db" / "developer.txt"
+
+    def developer_data():
+        if not profiles or not heroes_enabled:
+            return None
+        content = ui.read_text(developer_path)
+        if not content:
+            return None
+        fields = {item["title"]: item for item in ui.parse_categories(content)}
+        main = fields.get("Главная", {})
+        bio = fields.get("Кто она?", {})
+        from types import SimpleNamespace
+        try:
+            user = bot.get_chat(OWNER_ID)
+        except (ApiException, RequestException):
+            user = SimpleNamespace(id=OWNER_ID, first_name="Владелец бота", last_name=None, username=None)
+        profile = profiles.get_profile(OWNER_ID)
+        name = profiles.display_name(user)
+        identity = {"id": OWNER_ID, "race_key": profile.race_key, "class_key": profile.class_key}
+        emoji = profiles.heros.player_emoji(identity)
+        return user, profile, name, emoji, main.get("text") or (content if not fields else ""), bio.get("text") or ""
+
+    def about_page(chat_id, page="menu", message_id=None, current_media=False):
+        developer = developer_data()
+        keyboard = types.InlineKeyboardMarkup()
+        def add(label, target):
+            keyboard.add(types.InlineKeyboardButton(label, callback_data=f"common_about:{target}"))
+        if page == "menu":
+            text = "Чью анкету ты хочешь открыть?"
+            for key, module in characters.items():
+                add(character_menu_label(key, module), f"character:{key}")
+            if developer:
+                add(f"{developer[3]} {developer[2]}", "developer")
+            if not characters and not developer:
+                text = "Нет доступных анкет персонажей."
+        elif page.startswith("character:") and (module := characters.get(page.split(":", 1)[1])):
+            with ui.about_lock:
+                if (chat_id, message_id) in ui.replaced_messages:
+                    return
+                return module.show_about_menu(chat_id, message_id, current_media=current_media)
+        elif developer and page in ("developer", "bio", "abilities", "battle", "social", "weaknesses"):
+            user, profile, name, emoji, intro, bio = developer
+            if page == "developer":
+                text = intro or f"<b>{emoji} {escape(name)}</b>"
+                keyboard.row(
+                    types.InlineKeyboardButton("Кто она?", callback_data="common_about:bio"),
+                    types.InlineKeyboardButton("Способности", callback_data="common_about:abilities"),
+                    types.InlineKeyboardButton("Слабости", callback_data="common_about:weaknesses"),
+                )
+                add("❰ К персонажам", "menu")
+            elif page == "bio":
+                text, _ = profiles._show_profile(profile, user, None)
+                if bio:
+                    text += "\n\n" + bio
+                add("❰ Назад", "developer")
+            elif page == "abilities":
+                text = "<b>Способности</b>"
+                add("Боевые", "battle")
+                add("Социальные", "social")
+                add("❰ Назад", "developer")
+            else:
+                text, _ = profiles._show_effect_page(profile, page)
+                if page == "weaknesses":
+                    add("❰ Назад", "developer")
+                else:
+                    add("❰ К способностям", "abilities")
+        else:
+            text = "Анкета больше недоступна."
+            add("❰ К персонажам", "menu")
+        return ui.show_hero_page(chat_id, message_id, text, keyboard, current_media=current_media)
+
+    def command_about(message):
+        if message.chat.type != "private":
+            return
+        if refresh_resources:
+            refresh_resources()
+        about_page(message.chat.id)
+
+    def callback_common_about(call):
+        message = call.message
+        if not message or message.chat.type != "private" or message.chat.id != call.from_user.id:
+            ui.answer_about_callback(call.id)
+            return
+        if refresh_resources:
+            refresh_resources()
+        if not ui.answer_about_callback(call.id):
+            return
+        try:
+            about_page(message.chat.id, call.data.split(":", 1)[1], message.message_id,
+                       current_media=getattr(message, "content_type", "text") != "text")
+        except ApiTelegramException as error:
+            if error.error_code != 400 or "message is not modified" not in error.description.lower():
+                raise
+
+    def command_game(message):
+        action = telebot.util.extract_command(message.text)
+        if action not in ("fight", "check"):
+            return
+        if refresh_resources:
+            refresh_resources()
+        # От имени канала — без меню, только для авторизованного персонажа.
+        if getattr(message, "sender_chat", None) is not None:
+            for module in game_characters.values():
+                context = module.game_request_context(message)
+                if context is not None and context[0]:
+                    getattr(module, f"command_{action}")(message)
+                    return
+            return
+        user = getattr(message, "from_user", None)
+        if user is None or user.is_bot or user.id == OWNER_ID:
+            return
+        options = available_game_characters()
+        if not options:
+            bot.send_message(
+                message.chat.id, "Сейчас нет персонажей с доступным каналом.",
+                message_thread_id=(
+                    getattr(message, "message_thread_id", None)
+                    if getattr(message, "is_topic_message", False) else None
+                )
+            )
+            return
+        select_character(message, action, options)
+
+    def command_hp(message):
+        if duels and duels.command_hp(message):
+            return
+        recognized_context = None
+        for module in game_characters.values():
+            context = module.game_request_context(message)
+            if context is None:
+                continue
+            owner_channel, thread_id = context
+            recognized_context = context
+            with module.GAME_LOCK:
+                game = module.GAME_SESSION
+                if (
+                    not game or game["type"] != "fight" or game["status"] != "active"
+                    or game["chat_id"] != message.chat.id or game["thread_id"] != thread_id
+                ):
+                    continue
+                if owner_channel or any(p["id"] == message.from_user.id for p in game["players"]):
+                    module.command_hp(message)
+                    return
+        if recognized_context is not None:
+            owner_channel, thread_id = recognized_context
+            bot.send_message(
+                message.chat.id,
+                "Нет активной битвы персонажа в этой теме." if owner_channel
+                else "Ты не участвуешь в активной битве в этой теме.",
+                message_thread_id=thread_id
+            )
+
+    bot.message_handler(commands=['start'])(command_start)
+    bot.message_handler(commands=['help'])(command_help)
+    bot.message_handler(commands=['file_id'])(command_file_id)
+    bot.callback_query_handler(func=lambda call: call.data == 'open_help')(callback_help)
+    if characters or profiles:
+        bot.message_handler(commands=['about'], chat_types=['private'])(command_about)
+        bot.callback_query_handler(func=lambda call: bool(call.data) and call.data.startswith('common_about:'))(callback_common_about)
+    if game_characters:
+        bot.message_handler(commands=['fight', 'check'], chat_types=['group', 'supergroup'])(command_game)
+    if game_characters or duels:
+        bot.message_handler(commands=['hp'], chat_types=['group', 'supergroup'])(command_hp)
+    if duels:
+        bot.message_handler(commands=["duel"], chat_types=["group", "supergroup"])(duels.command_duel)
+    if profiles:
+        bot.message_handler(commands=["stat"], chat_types=["private", "group", "supergroup"])(command_stat)
+        bot.callback_query_handler(func=lambda call: bool(call.data) and call.data.startswith("stat_page:") and len(call.data.split(":")) == 3)(callback_stat)
+    if characters or game_characters:
+        bot.callback_query_handler(
+            func=lambda call: bool(call.data) and call.data.startswith("character:select:")
+            and len(call.data.split(":")) == 4
+        )(callback_character)
+
+# ==================== МАРШРУТИЗАЦИЯ ИГРОВЫХ СОБЫТИЙ ====================
+def register_character_events(bot, characters, game_characters, session_lock, refresh_resources, duels=None):
+    """Каждое событие передаётся только одному владельцу игровой сессии."""
+    skill_prefixes = ("skill:apply:", "weapon:apply:", "attack:apply:",
+                      "hp:open:", "effect:apply:", "d12:apply:")
+    about_prefixes = {module.ABOUT_PREFIX: module for module in characters.values()}
+    if len(about_prefixes) != len(characters):
+        raise ValueError("Совпали идентификаторы анкет персонажей")
+
+    def active_modules():
+        return [module for module in game_characters.values() if module.GAME_SESSION]
+
+    def token_module(token):
+        matches = [module for module in active_modules()
+                   if token in module.PENDING_INLINE
+                   and module.PENDING_INLINE[token].get("game_id") == module.GAME_SESSION["id"]]
+        return matches[0] if len(matches) == 1 else None
+
+    def answer_inline(query, results):
+        try:
+            bot.answer_inline_query(query.id, results[:50], cache_time=0, is_personal=True)
+        except ApiTelegramException as error:
+            if error.error_code != 400 or "query is too old" not in str(error).lower():
+                raise
+
+    def inline_query(query):
+        with session_lock:
+            candidates = active_modules()
+            owner = query.from_user.id == OWNER_ID
+            duel_member = bool(duels and duels.hero_busy(query.from_user.id))
+            if not owner:
+                candidates = [module for module in candidates
+                              if any(p["id"] == query.from_user.id for p in module.GAME_SESSION["players"])]
+            if owner or candidates or duel_member:
+                refresh_resources()
+            text = query.query.strip()
+            scoped = re.match(r"^#([0-9a-f]{16})(?:\s+|$)", text)
+            if scoped:
+                candidates = [module for module in candidates if module.GAME_SESSION["id"] == scoped[1]]
+                query = copy(query)
+                query.query = text[scoped.end():]
+            duel_items = duels.inline_skills(query, scoped[1] if scoped else None) if duel_member else []
+            groups = []
+            for module in candidates:
+                items = module.inline_skills(query)
+                if not scoped and (len(candidates) > 1 or duel_items):
+                    name = module.character_name(module.GAME_SESSION.get("phase", 1))
+                    for item in items:
+                        item.description = f'{name} · {item.description or ""}'[:140]
+                groups.append(items)
+            if duel_items:
+                groups.append(duel_items)
+            if owner and not scoped and not candidates and not duel_member and game_characters:
+                groups.append(next(iter(game_characters.values())).inline_skills(query))
+            results = [items[index] for index in range(max(map(len, groups), default=0))
+                       for items in groups if index < len(items)]
+            answer_inline(query, results)
+
+    def chosen_inline(result):
+        with session_lock:
+            if duels and result.result_id in duels.PENDING_INLINE:
+                duels.chosen_skill(result)
+                return
+            module = token_module(result.result_id)
+            if module:
+                module.chosen_skill(result)
+
+    def capture_inline(message):
+        with session_lock:
+            markup = getattr(message, "reply_markup", None)
+            if not markup:
+                return
+            for row in (markup.inline_keyboard if hasattr(markup, "inline_keyboard") else markup.keyboard):
+                for button in row:
+                    data = getattr(button, "callback_data", "") or ""
+                    if duels and data.startswith("duel:skill:"):
+                        duels.capture_skill_message(message)
+                        return
+                    if data.startswith(skill_prefixes):
+                        module = token_module(data.rsplit(":", 1)[-1])
+                        if module:
+                            module.capture_skill_message(message)
+                            return
+
+    def dice(message):
+        if duels and duels.check_dice(message):
+            return
+        reply = getattr(message, "reply_to_message", None)
+        if not reply:
+            return
+        with session_lock:
+            for module in active_modules():
+                game = module.GAME_SESSION
+                context = module.game_request_context(message)
+                if context is None or game["chat_id"] != message.chat.id or game["thread_id"] != context[1]:
+                    continue
+                target = ((game.get("turn") or {}).get("message_id")
+                          if game["type"] == "fight" else game.get("skill_message_id"))
+                selected_message = None
+                if game["type"] == "check" and not context[0]:
+                    player = next((p for p in game["players"] if p["id"] == message.from_user.id), None)
+                    if player:
+                        selected = player.get("social_selected") or {}
+                        if selected.get("round") == game["round_number"]:
+                            selected_message = selected.get("message_id")
+                if reply.message_id in (target, selected_message):
+                    module.check_dice(message)
+                    return
+
+    def callback(call):
+        data = call.data
+        message = getattr(call, "message", None)
+        inline_id = getattr(call, "inline_message_id", None)
+        with session_lock:
+            if duels and data.startswith("duel:"):
+                duels.callback(call)
+                return
+            if data.startswith("about:"):
+                refresh_resources()
+                module = next((module for prefix, module in about_prefixes.items()
+                               if data.startswith(prefix)), None)
+                if module is None and data.split(":")[1] in ("back", "open", "child", "show"):
+                    module = characters.get("arlekhino")
+                if module:
+                    module.callback_about(call)
+                    return
+            elif data.startswith(skill_prefixes):
+                module = token_module(data.rsplit(":", 1)[-1])
+                if module:
+                    module.confirm_skill(call)
+                    return
+            elif data.startswith("check_history:") and getattr(message, "chat", None):
+                for module in game_characters.values():
+                    try:
+                        history = module.load_check_history(message.chat.id, message.message_id)
+                    except sqlite3.Error as error:
+                        print(f"Ошибка чтения истории {module.__name__}: {error}")
+                        continue
+                    if history:
+                        module.callback_check_history(call)
+                        return
+            elif data.startswith(("check:", "fight:")):
+                kind = data.split(":", 1)[0]
+                for module in active_modules():
+                    game = module.GAME_SESSION
+                    if game["type"] != kind:
+                        continue
+                    if inline_id:
+                        matches = kind == "fight" and inline_id in game.get("hp_inline_messages", ())
+                    else:
+                        matches = (getattr(message, "chat", None) is not None
+                                   and message.chat.id == game["chat_id"]
+                                   and message.message_id in [game["message_id"], *game.get("hp_messages", ())])
+                    if matches:
+                        getattr(module, f"callback_{kind}")(call)
+                        return
+            bot.answer_callback_query(call.id, "Это действие больше недоступно.")
+
+    def cleanup(message):
+        for module in characters.values():
+            channel = module.channel_mod
+            if channel and message.chat.id == channel.CHANNEL_ID:
+                module.cleanup_channel_service(message)
+                return
+
+    if characters or duels:
+        bot.callback_query_handler(func=lambda call: bool(call.data) and call.data.startswith(
+            ("about:", "check:", "fight:", "check_history:", *skill_prefixes) + (("duel:",) if duels else ())
+        ))(callback)
+    if characters:
+        bot.message_handler(content_types=["new_chat_title", "new_chat_photo"], chat_types=["channel"])(cleanup)
+        bot.channel_post_handler(content_types=["new_chat_title", "new_chat_photo"])(cleanup)
+    if game_characters or duels:
+        bot.inline_handler(func=lambda query: True)(inline_query)
+        bot.chosen_inline_handler(func=lambda result: True)(chosen_inline)
+        bot.message_handler(content_types=["text"], func=lambda m: bool(getattr(m, "via_bot", None)))(capture_inline)
+    if game_characters or duels:
+        bot.message_handler(content_types=["dice"], chat_types=["group", "supergroup"])(dice)
+
+# ==================== ЗАПУСК БОТА ====================
+def main():
+    bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
+    setup_owner_notifications(bot)
+
+    me = bot.get_me()
+    ui = TelegramUI(bot)
+
+    # Необязательные персонажи в characters/<имя>/<имя>.py.
+    characters, channel_modules = {}, {}
+    for path in sorted((ROOT_DIR / "characters").glob("*")):
+        key = path.name
+        if not path.is_dir() or not key.isidentifier() or key.startswith("_"):
+            continue
+        module = load_optional_module(f"characters.{key}.{key}")
+        channel = load_optional_module(f"characters.{key}.channel_mod")
+        if channel is not None:
+            channel_modules[key] = channel
+        if module is not None:
+            required = (
+                "register", "character_name", "show_about_menu", "callback_about",
+                "command_fight", "command_check", "command_hp", "game_request_context",
+                "active_hero", "inline_skills", "chosen_skill", "capture_skill_message",
+                "confirm_skill", "check_dice", "callback_check", "callback_fight",
+                "load_check_history", "callback_check_history", "cleanup_channel_service",
+                "init_game_storage", "restore_game_session", "resume_game", "game_result_sender",
+            )
+            if (not all(callable(getattr(module, name, None)) for name in required)
+                    or not isinstance(getattr(module, "ABOUT_PREFIX", None), str)
+                    or not hasattr(module, "GAME_SESSION")
+                    or not isinstance(getattr(module, "PENDING_INLINE", None), dict)):
+                print(f"Ошибка подключения {key}: модуль не поддерживает интерфейс персонажа 4.4.")
+                continue
+            characters[key] = module
+
+    heros = load_optional_module("heros.heros")
+    profiles = load_optional_module("heros.profiles") if heros is not None else None
+    hero_media = None
+    channel_ids = register_channels(bot, channel_modules.values(), me.id)
+    setup_premium(bot, channel_ids)
+
+    if heros is not None and profiles is not None:
+        heros.configure_catalog(ui.parse_categories, ui.read_catalog_text, OWNER_ID)
+        legacy_db = ROOT_DIR / "characters" / "arlekhino" / "data" / "db" / "arlechino.sqlite3"
+        try:
+            profiles.init_storage(legacy_db_path=legacy_db)
+        except (sqlite3.Error, OSError) as error:
+            print(f"Ошибка подключения базы героев: {error}")
+            profiles = None
+
+    heroes_enabled = heros is not None and profiles is not None
+    game_characters = characters.copy() if heroes_enabled else {}
+    session_lock = threading.RLock()
+    duels = None
+
+    def character_hero_busy(user_id, exclude=None):
+        with session_lock:
+            return any(
+                p["id"] == user_id
+                for other, module in game_characters.items() if other != exclude
+                for p in (module.GAME_SESSION or {}).get("players", ())
+            )
+
+    def other_hero_busy(key, user_id):
+        with session_lock:
+            return character_hero_busy(user_id, exclude=key) or bool(duels and duels.hero_busy(user_id))
+
+    def active_hero(user_id):
+        with session_lock:
+            matches = [player for module in game_characters.values()
+                       if (player := module.active_hero(user_id)) is not None]
+            if duels and (player := duels.active_hero(user_id)) is not None:
+                matches.append(player)
+            return matches[0] if len(matches) == 1 else None
+
+    def reload_between_games():
+        nonlocal hero_media
+        with session_lock:
+            if duels and duels.has_unfinished_turn():
+                return False
+            for module in game_characters.values():
+                game = module.GAME_SESSION
+                if game and (game.get("turn") or game["status"] == "waiting_dice"):
+                    return False
+
+            # Сканирование только разрешённых файлов. Новые персонажи, ядро
+            # и каналы подключаются при следующем запуске бота.
+            names = []
+            catalog_paths = []
+            for key, module in characters.items():
+                prefix = f"characters.{key}"
+                base = ROOT_DIR / "characters" / key
+                names.append(f"{prefix}.data.media")
+                if key in game_characters:
+                    names.append(f"{prefix}.weapon")
+                    for folder in ("skills", "buffs_debuffs"):
+                        names.extend(
+                            f"{prefix}.{folder}.{path.stem}"
+                            for path in (base / folder).glob("*.py")
+                            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", path.stem)
+                            and not path.stem.startswith("_")
+                        )
+                catalog_paths.append(base / "data" / "text" / "person.txt")
+            if heroes_enabled:
+                names.extend(("heros.db.media", "heros.lionia", "heros.wandering_light"))
+            if heros is not None:
+                catalog_paths.append(heros.DESCRIPTIONS_PATH)
+
+            changed = refresh_modules(names)
+            changed |= ui.refresh_catalogs(catalog_paths)
+
+            # Модули персонажей хранят прямые ссылки на медиабиблиотеки.
+            # Обновляем ссылки только после успешной публикации новой версии.
+            hero_media = load_optional_module("heros.db.media") if heros is not None else None
+            for key, module in characters.items():
+                module.media_settings = load_optional_module(f"characters.{key}.data.media")
+                module.hero_media = hero_media
+                if changed:
+                    module.PENDING_INLINE.clear()
+            if changed and duels:
+                duels.PENDING_INLINE.clear()
+            return changed
+
+    # Первичное подключение ресурсов до восстановления сохранённых игр.
+    reload_between_games()
+
+    def read_start():
+        return ui.read_text(ROOT_DIR / "start.txt") or "Добро пожаловать! Открой список доступных команд."
+
+    for key, module in characters.items():
+        module.register(
+            bot, load_optional_module, reload_between_games,
+            telegram_ui=ui, channel_module=channel_modules.get(key), channel_ids=channel_ids,
+            owner_id=OWNER_ID,
+            hero_module=heros if heroes_enabled else None,
+            profile_module=profiles, hero_media_module=hero_media,
+            session_lock=session_lock,
+            other_hero_busy=lambda user_id, key=key: other_hero_busy(key, user_id),
+        )
+        module.BOT_SELF_ID = me.id
+
+    for key, module in tuple(game_characters.items()):
+        try:
+            module.init_game_storage()
+            module.restore_game_session()
+        except (sqlite3.Error, OSError) as error:
+            print(f"Ошибка базы персонажа {key}: {error}")
+            game_characters.pop(key)
+
+    # Дуэли используют ту же БД героев и блокировку, что и игры персонажей.
+    # Интерфейс дуэлей подключается только после восстановления общей БД.
+    if heroes_enabled:
+        candidate = load_optional_module("heros.duels")
+        if candidate is not None:
+            try:
+                candidate.init_storage(session_lock, character_hero_busy)
+                candidate.register(bot, ui, OWNER_ID, reload_between_games, module_loader=load_optional_module, bot_id=me.id)
+                duels = candidate
+            except (sqlite3.Error, OSError, ValueError) as error:
+                print(f"Ошибка подключения базы дуэлей: {error}")
+
+    register_common_commands(
+        bot, ui, read_start=read_start, characters=characters,
+        heroes_enabled=heroes_enabled, game_characters=game_characters,
+        refresh_resources=reload_between_games, duels=duels, profiles=profiles if heroes_enabled else None,
+    )
+    register_character_events(bot, characters, game_characters, session_lock, reload_between_games, duels=duels)
+    if heroes_enabled:
+        profiles.register(bot, ui.show_hero_page, ui.answer_about_callback, active_hero,
+                          refresh_resources=reload_between_games)
+
+    _ORIGINAL_STDOUT.write(f"@{me.username} успешно запущен.\n")
+    _ORIGINAL_STDOUT.flush()
+
+    for module in game_characters.values():
+        module.resume_game()
+        threading.Thread(target=module.game_result_sender, daemon=True).start()
+
+    if duels:
+        duels.resume_games()
+
+    bot.infinity_polling(
+        skip_pending=True,
+        allowed_updates=[
+            "message", "callback_query", "my_chat_member",
+            "inline_query", "chosen_inline_result", "channel_post",
+        ]
+    )
+
+if __name__ == "__main__":
+    main()
