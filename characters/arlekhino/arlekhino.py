@@ -12,6 +12,7 @@ from hashlib import blake2s
 from telebot import types
 from contextlib import closing
 from html import escape, unescape
+from requests import get as http_get
 from requests.exceptions import RequestException
 from telebot.apihelper import ApiException, ApiTelegramException
 
@@ -168,6 +169,14 @@ def init_game_storage():
                 FROM check_history
             """)
             db.execute("PRAGMA user_version=1")
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS d12_stickers (
+                value INTEGER PRIMARY KEY CHECK (value BETWEEN 1 AND 12),
+                source TEXT NOT NULL,
+                file_id TEXT NOT NULL
+            )
+        """)
 
         _migrate_hero_statistics(db)
         db.commit()
@@ -412,7 +421,7 @@ def ability_title(key, fields=None):
         fields = person_fields()
 
     if key == "life_debt":
-        return hero_combat.effect_title(key) if hero_combat else "♨️ Долг жизни"
+        return hero_combat.effect_title(key) if hero_combat else " ".join(fields.get("buff_1", "").split())
     if key in ("hero_action", "wandering_light", "lionia", "fairy"):
         return hero_combat.skill_title(key) if hero_combat else ""
     return " ".join(
@@ -981,6 +990,7 @@ def record_game_departure(game, uid):
         "tag": player["tag"],
         "race_key": player.get("race_key"),
         "class_key": player.get("class_key"),
+        "synergy_key": player.get("synergy_key"),
         "evolved": bool(player.get("absorbed", {}).get("evolved")),
         "roll": state.get("rolls", {}).get(uid),
         "action_kind": (
@@ -1006,6 +1016,7 @@ def attach_game_membership(game, item):
             result["joined"] = player.pop("joined_late", False)
             result["race_key"] = player.get("race_key")
             result["class_key"] = player.get("class_key")
+            result["synergy_key"] = player.get("synergy_key")
             result["evolved"] = bool(player.get("absorbed", {}).get("evolved"))
 
     item["departures"] = game.pop("departures", [])
@@ -1112,11 +1123,12 @@ def append_unfinished_history(game):
 def unfinished_history_lines(item, mode, channel_title):
     lines = ["<i>Ход не завершён. Результаты не рассчитаны.</i>"]
 
+    character = []
     if item.get("action"):
-        lines.append(escape(item["action"]))
+        character.append(escape(item["action"]))
 
     if item.get("bot_roll") is not None:
-        lines.append(
+        character.append(
             fight_bot_roll_line(channel_title, item)
             if mode == "fight"
             else (
@@ -1124,6 +1136,10 @@ def unfinished_history_lines(item, mode, channel_title):
                 f'🎲 {item["bot_roll"]}'
             )
         )
+
+    if character:
+        lines.extend(["<blockquote expandable>" + "\n".join(character) + "</blockquote>"]
+                     if mode == "fight" else character)
 
     for player in item.get("players", []):
         tag = history_player_tag(player, mode)
@@ -1136,7 +1152,8 @@ def unfinished_history_lines(item, mode, channel_title):
             else "—"
         )
 
-        lines.append(f"{tag}: {dice}")
+        body = f"{tag}: {dice}"
+        lines.append(f"<blockquote expandable>{body}</blockquote>" if mode == "fight" else body)
 
     lines.extend(history_departure_lines(item, mode))
 
@@ -1400,7 +1417,7 @@ def check_history_pages(rounds):
     ]
 
 def send_game_report(
-    game, report, finished=False, edit_last=False, summary=None, outcome=None
+    game, report, finished=False, edit_last=False, outcome=None
 ):
     """Отправляет ход или сначала сохраняет итог игры в SQLite."""
     is_fight = game["type"] == "fight"
@@ -1409,7 +1426,11 @@ def send_game_report(
         if media_settings and not edit_last else None
     )
 
+    report_parts = ui.split_text(report) if is_fight else [report]
     if finished:
+        if len(report_parts) > 1:
+            # Итог должен остаться одним сообщением с навигацией по полной истории.
+            report = report_parts[-1] + "\nПодробности в результатах ходов."
         rounds = game["round_history"]
         pages = (
             fight_history_pages(rounds, game["channel_title"])
@@ -1443,7 +1464,7 @@ def send_game_report(
     phase_change = is_fight and rounds and rounds[-1].get("phase_change")
     if (
         asset and phase_change
-        and len(unescape(re.sub(r"<[^>]+>", "", report))) <= 1024
+        and len(unescape(re.sub(r"<[^>]+>", "", report)).encode("utf-16-le")) // 2 <= 1024
     ):
         try:
             sent = ui.send_asset(
@@ -1457,17 +1478,18 @@ def send_game_report(
 
     if sent is None:
         try:
-            sent = bot.send_message(
-                game["chat_id"], report, message_thread_id=game["thread_id"],
-                reply_markup=keyboard
-            )
+            for index, part in enumerate(report_parts):
+                sent = bot.send_message(
+                    game["chat_id"], part, message_thread_id=game["thread_id"],
+                    reply_markup=keyboard if index == len(report_parts) - 1 else None
+                )
         except ApiTelegramException as error:
             print(f"Ошибка отправки игрового отчёта: {error}")
             return
 
     game["last_report"] = {
         "message_id": sent.message_id,
-        "text": summary if summary is not None else report,
+        "text": report,
         "caption_mode": caption_mode
     }
     save_game_session()
@@ -1580,6 +1602,7 @@ def command_check(message):
                 "tag": check_player_tag(user),
                 "race_key": profile.race_key,
                 "class_key": profile.class_key,
+                "synergy_key": profile.synergy_key,
             })
 
         game = {
@@ -1682,6 +1705,7 @@ def callback_check(call):
                     "tag": check_player_tag(call.from_user),
                     "race_key": profile.race_key,
                     "class_key": profile.class_key,
+                    "synergy_key": profile.synergy_key,
                     "joined_late": (
                         bool(game["round_history"])
                         or game["status"] == "waiting_dice"
@@ -2023,9 +2047,11 @@ def inline_skills(query):
                         keyboard.add(types.InlineKeyboardButton(
                             "Подтвердить", callback_data=f"effect:apply:0:{token}",
                         ))
-                        description = getattr(effect, "DESCRIPTION", "")
+                        description = (hero_combat.game_text(key + "_description")
+                                       if key in ("hero_action", "wandering_light", "lionia")
+                                       else getattr(effect, "DESCRIPTION", ""))
                         if choice.get("reply_target"):
-                            description = "Отправь ответом союзнику. Без ответа цель — ты."
+                            description = hero_combat.game_text("support_reply_description")
 
                         thumbnail_key = skill_key
                         if (
@@ -2683,6 +2709,7 @@ def confirm_skill(call):
                 "choice": choice,
                 "title": (
                     choice["label"] if needs_roll or key == "scarlet_bind"
+                    else hero_combat.game_text("wandering_light_action") if key == "wandering_light"
                     else getattr(effect, "ACTION_LABEL", title)
                 )
             }
@@ -2719,43 +2746,24 @@ def confirm_skill(call):
 
             value = secrets.randbelow(12) + 1
 
-            try:
-                with d12_image(value) as photo:
-                    bot.send_photo(
-                        game["chat_id"],
-                        photo,
-                        caption=f"D12: {value}",
-                        message_thread_id=game["thread_id"],
-                        reply_parameters=types.ReplyParameters(
-                            message_id=turn["message_id"]
-                        )
-                    )
-
-            except Exception as error:
-                print(f"Ошибка отправки D12: {error}")
-                return
-
             turn["bot_roll"] = value
-
             PENDING_INLINE.pop(token, None)
             save_game_session()
 
             try:
-                if call.inline_message_id:
-                    bot.edit_message_text(
-                        f"D12: {value}",
-                        inline_message_id=call.inline_message_id
-                    )
+                send_d12_sticker(game, value)
+            except Exception as error:
+                print(f"Ошибка отправки D12 ({value}): {type(error).__name__}")
 
-                else:
-                    bot.edit_message_text(
-                        f"D12: {value}",
-                        chat_id=pending["chat_id"],
-                        message_id=pending["message_id"]
-                    )
-
-            except ApiTelegramException as error:
-                print(f"Ошибка обновления D12: {error}")
+            try:
+                location = (
+                    {"inline_message_id": call.inline_message_id}
+                    if call.inline_message_id else
+                    {"chat_id": pending["chat_id"], "message_id": pending["message_id"]}
+                )
+                bot.edit_message_reply_markup(reply_markup=None, **location)
+            except Exception as error:
+                print(f"Ошибка обновления D12: {type(error).__name__}")
 
             resolve_fight_turn(game)
             return
@@ -3022,15 +3030,6 @@ def confirm_skill(call):
 
 # ==================== ОБРАБОТКА КУБИКОВ ====================
 # ===== D12 =====
-def d12_available():
-    try:
-        from PIL import Image, ImageDraw, ImageFont  
-
-        return True
-
-    except ImportError:
-        return False
-
 def d12_ready(game):
     turn = game.get("turn") or {}
 
@@ -3042,71 +3041,87 @@ def d12_ready(game):
         and bool(turn.get("player_ids"))
         and turn.get("bot_roll") is None
         and not game_pending_players(game)
-        and d12_available()
     )
 
-def d12_image(value):
-    from PIL import Image, ImageDraw, ImageFont
+def send_d12_sticker(game, value):
+    """Отправляет стикер D12, конвертируя исходник только при отсутствии кэша."""
+    raw = getattr(media_settings, "D12_IMAGES", {}).get(f"d12_{value}")
+    # Документ с PNG сохраняет прозрачность, в отличие от Telegram-фото.
+    # Для проверки источника используем существующий разбор медиа.
+    if isinstance(raw, (tuple, list)) and len(raw) == 2 and raw[0] == "document":
+        raw = ("photo", raw[1])
+    asset = ui.parse_asset(raw)
+    if not asset or asset[0] != "photo":
+        raise ValueError("D12 image is not configured")
+    source = asset[1]
+    with closing(sqlite3.connect(DB_PATH, timeout=15)) as db:
+        cached = db.execute(
+            "SELECT file_id FROM d12_stickers WHERE value=? AND source=?",
+            (value, source),
+        ).fetchone()
 
-    image = Image.new("RGB", (256, 256), "#21191e")
-    draw = ImageDraw.Draw(image)
+    options = dict(message_thread_id=game["thread_id"],
+                   reply_parameters=types.ReplyParameters(message_id=game["turn"]["message_id"]),
+                   timeout=20)
+    if cached:
+        try:
+            bot.send_sticker(game["chat_id"], cached[0], **options)
+        except ApiTelegramException as error:
+            # Устаревший file_id не должен мешать следующим броскам.
+            # В текущем ходе повторно не отправляем медиа.
+            if error.error_code == 400:
+                with closing(sqlite3.connect(DB_PATH, timeout=15)) as db, db:
+                    db.execute("DELETE FROM d12_stickers WHERE value=? AND source=? AND file_id=?",
+                               (value, source, cached[0]))
+            raise
+        return
 
-    outer = [
-        (128, 12),
-        (235, 90),
-        (194, 228),
-        (62, 228),
-        (21, 90)
-    ]
+    from PIL import Image, ImageOps
 
-    inner = [
-        (128, 50),
-        (198, 101),
-        (171, 184),
-        (85, 184),
-        (58, 101)
-    ]
+    max_input = 20 * 1024 * 1024
+    if source.startswith("https://"):
+        with http_get(source, stream=True, timeout=(5, 10)) as response:
+            response.raise_for_status()
+            with io.BytesIO() as stream:
+                for chunk in response.iter_content(64 * 1024):
+                    if stream.tell() + len(chunk) > max_input:
+                        raise ValueError("D12 image is too large")
+                    stream.write(chunk)
+                data = stream.getvalue()
+    else:
+        file = bot.get_file(source)
+        if (file.file_size or 0) > max_input or not file.file_path:
+            raise ValueError("D12 image is not downloadable")
+        data = bot.download_file(file.file_path)
+    if not data or len(data) > max_input:
+        raise ValueError("Invalid D12 image size")
 
-    draw.polygon(
-        outer,
-        fill="#742435",
-        outline="#e2a0a0",
-        width=3
-    )
-
-    for i in range(5):
-        j = (i + 1) % 5
-
-        draw.polygon(
-            [outer[i], outer[j], inner[j], inner[i]],
-            fill="#9b3546" if i % 2 else "#54212c",
-            outline="#e2a0a0",
-            width=2
-        )
-
-    draw.polygon(
-        inner,
-        fill="#812c3c",
-        outline="#e2a0a0",
-        width=3
-    )
-
-    draw.text(
-        (128, 122),
-        str(value),
-        font=ImageFont.load_default(size=64),
-        anchor="mm",
-        fill="white"
-    )
-
-    stream = io.BytesIO()
-
-    image.save(stream, format="PNG")
-
-    stream.seek(0)
-    stream.name = "d12.png"
-
-    return stream
+    with Image.open(io.BytesIO(data)) as original:
+        if original.format not in ("PNG", "JPEG", "WEBP") or getattr(original, "n_frames", 1) != 1:
+            raise ValueError("D12 requires a static PNG, JPEG or WEBP")
+        if original.width * original.height > 20_000_000:
+            raise ValueError("D12 image has too many pixels")
+        image = ImageOps.exif_transpose(original).convert("RGBA")
+    ratio = 512 / max(image.size)
+    size = tuple(max(1, round(side * ratio)) for side in image.size)
+    image = image.resize(size, Image.Resampling.LANCZOS)
+    with io.BytesIO() as sticker:
+        sticker.name = f"d12_{value}.webp"
+        for quality in (90, 75, 55, 35, 15):
+            sticker.seek(0)
+            sticker.truncate()
+            image.save(sticker, format="WEBP", quality=quality, alpha_quality=100)
+            if 0 < sticker.tell() <= 512 * 1024:
+                break
+        else:
+            raise ValueError("D12 sticker exceeds 512 KB")
+        sticker.seek(0)
+        message = bot.send_sticker(game["chat_id"], sticker, **options)
+    file_id = message.sticker.file_id
+    with closing(sqlite3.connect(DB_PATH, timeout=15)) as db, db:
+        db.execute("""INSERT INTO d12_stickers (value, source, file_id) VALUES (?, ?, ?)
+            ON CONFLICT(value) DO UPDATE SET source=excluded.source, file_id=excluded.file_id""",
+            (value, source, file_id))
 
 def check_dice(message):
     """Принимает кубики соперников и персонажа."""
@@ -3331,14 +3346,14 @@ def fight_try_phase_change(game, modules):
     ):
         if (
             phase != 2
-            or game["phase"] == phase
-            or not d12_available()
+            or game["phase"] != 1
         ):
             continue
 
         candidate = {**game, "phase": phase}
 
         if not load_fight_attacks(candidate):
+            print("Переход во вторую фазу отложен: нет доступных атак второй фазы.")
             continue
 
         old_max = game["max_hp"]
@@ -3360,6 +3375,7 @@ def fight_try_phase_change(game, modules):
                     "tag": p["tag"],
                     "race_key": p.get("race_key"),
                     "class_key": p.get("class_key"),
+                    "synergy_key": p.get("synergy_key"),
                     "evolved": bool(p.get("absorbed", {}).get("evolved")),
                     "hp": p["hp"],
                     "max_hp": p["max_hp"],
@@ -3388,6 +3404,7 @@ def fight_add_player(game, user):
         "tag": check_player_tag(user),
         "race_key": profile.race_key,
         "class_key": profile.class_key,
+        "synergy_key": profile.synergy_key,
         "wandering_light": 0,
         "joined_late": game["status"] == "active",
     }
@@ -3945,11 +3962,18 @@ def fight_hp_text(game):
     def title(key):
         return escape(ability_title(key, abilities))
 
+    turn = game.get("turn") or {}
+    if turn.get("bot_roll") is not None:
+        actor += f' | {"D12" if game["phase"] == 2 else "🎲"} {turn["bot_roll"]}'
+
     stats = [
         actor,
         f'ℍℙ: {game["hp"]} / {game["max_hp"]}',
         f'𝕄𝕒𝕟𝕒: {game["mana"]} / {game["max_mana"]}'
     ]
+
+    if turn.get("action"):
+        stats.append(escape(turn["action"]))
 
     weapon_name = available_weapon()
 
@@ -3971,7 +3995,7 @@ def fight_hp_text(game):
 
     text = (
         "⚔️ <b>Ход битвы</b>\n"
-        "<blockquote>"
+        "<blockquote expandable>"
         + "\n".join(stats)
         + "</blockquote>"
     )
@@ -4003,10 +4027,16 @@ def fight_hp_text(game):
             f'\n𝐌𝐚𝐧𝐚: {player["mana"]} / {player["max_mana"]}'
             if "mana" in player else ""
         )
+        record = turn.get("opponent_actions", {}).get(player["id"], {})
+        roll = turn.get("rolls", {}).get(player["id"])
+        roll_text = (f" | 🎲 {roll}" if roll is not None
+                     and record.get("kind", "dice") in ("dice", "defense", "flower_cover", "hero_attack", "healing", "dodge", "focus")
+                     else " | без броска" if roll is not None else "")
+        action = f'\n{escape(record["title"])}' if record.get("title") else ""
         text += (
-            f'\n<blockquote>{marker}<b>{player_label(player)}</b>\n'
+            f'\n<blockquote expandable>{marker}<b>{player_label(player)}</b>{roll_text}\n'
             f'𝐇𝐏: {player["hp"]} / {player["max_hp"]}'
-            f'{mana}{extra}</blockquote>'
+            f'{mana}{action}{extra}</blockquote>'
         )
 
     return text
@@ -4026,7 +4056,7 @@ def fight_mana_line(data, *, label="𝐌𝐚𝐧𝐚"):
     return line
 
 def fight_turn_body(
-    item, channel_title, effects_quote=False, history=False
+    item, channel_title, history=False
 ):
     """Формирует отчёт хода либо запись истории."""
 
@@ -4071,15 +4101,8 @@ def fight_turn_body(
     if report_lines and title(item.get("skill_title_key") or ""):
         effects.extend(report_lines(item, title))
 
-    if effects:
-        if effects_quote:
-            lines.append(
-                "<blockquote expandable>"
-                + "\n".join(effects)
-                + "</blockquote>"
-            )
-        else:
-            lines.extend(effects)
+    lines.extend(effects)
+    lines = ["<blockquote expandable>" + "\n".join(lines) + "</blockquote>"]
 
     # === ПОКАЗАТЕЛИ СОПЕРНИКОВ ===
     for player in item["players"]:
@@ -4104,20 +4127,16 @@ def fight_turn_body(
             if history else player_label(player)
         )
 
-        lines.extend([
-            "",
+        body = [
             f"{tag}: {dice}",
             f'{action} / {player["result"]}',
             hero_combat.hp_line(player)
-        ])
+        ]
 
         if "mana" in player:
-            lines.append(fight_mana_line(player))
-        lines.extend(
-            fight_effect_lines(
-                modules, "player_lines", player, title
-            )
-        )
+            body.append(fight_mana_line(player))
+        body.extend(fight_effect_lines(modules, "player_lines", player, title))
+        lines.append("<blockquote expandable>" + "\n".join(body) + "</blockquote>")
 
     change = item.get("phase_change")
 
@@ -4125,20 +4144,18 @@ def fight_turn_body(
         lines.extend([
             "",
             "<b>🐦‍🔥 Переход во вторую фазу</b>",
-            escape(
-                change.get("character_name")
-                or character_name(2)
-            ),
-            f'ℍℙ: {change["hp"]} / {change["max_hp"]}'
         ])
+        body = [escape(change.get("character_name") or character_name(2)),
+                f'ℍℙ: {change["hp"]} / {change["max_hp"]}']
+        if "mana" in change:
+            body.append(fight_mana_line(change, label="𝕄𝕒𝕟𝕒"))
+        lines.append("<blockquote expandable>" + "\n".join(body) + "</blockquote>")
 
         for p in change["players"]:
-            lines.append(
-                f'{player_label(p)}: '
-                f'{p["hp"]} / {p["max_hp"]} HP'
-            )
+            body = [player_label(p), hero_combat.hp_line(p)]
             if "mana" in p:
-                lines.append(f'𝐌𝐚𝐧𝐚: {p["mana"]} / {p["max_mana"]}')
+                body.append(fight_mana_line(p))
+            lines.append("<blockquote expandable>" + "\n".join(body) + "</blockquote>")
 
     if history:
         lines.extend(history_departure_lines(item, "fight"))
@@ -4179,28 +4196,28 @@ def fight_history_pages(rounds, channel_title):
                 life_purpose_line(item["life_purpose"])
             ]
 
-        sections.append(
-            f'<b>Ход {item.get("number", index)}</b>\n'
-            '<blockquote expandable>'
-            + "\n".join(lines)
-            + '</blockquote>'
-        )
+            # Только старые отчёты не содержат отдельных цитат участников.
+            lines = ["<blockquote expandable>" + "\n".join(lines) + "</blockquote>"]
+        heading = f'<b>Ход {item.get("number", index)}</b>\n'
+        for part in ui.split_text("\n".join(lines), first_limit=3100):
+            sections.append(heading + part)
 
     pages = []
     current = []
     size = 0
 
     for section in sections:
+        width = len(section.encode("utf-16-le")) // 2
         if current and (
             len(current) >= 10
-            or size + len(section) > 3100
+            or size + width > 3100
         ):
             pages.append(current)
             current = []
             size = 0
 
         current.append(section)
-        size += len(section)
+        size += width
 
     if current:
         pages.append(current)
@@ -4445,6 +4462,10 @@ def finish_fight_turn(game):
                 )
 
                 target["base_damage"] = target["damage"]
+                target["main_comparison"] = True
+                target["physical_hit"] = skill["id"] in (
+                    "normal_attack_f1", "normal_attack_f2_scythes", "normal_attack_f2_threads"
+                )
                 run_fight_hooks(
                     modules, "on_damage", ctx, target
                 )
@@ -4626,27 +4647,16 @@ def finish_fight_turn(game):
     if item["phase_change"]:
         sync_channel_phase(2)
 
-    body = fight_turn_body(
-        item,
-        game["channel_title"],
-        effects_quote=not finished
-    )
+    body = fight_turn_body(item, game["channel_title"])
 
     lines.insert(2, body)
 
     report = "\n".join(lines)
 
-    summary = "\n".join(
-        lines[:2]
-        + [fight_turn_body(item, game["channel_title"])]
-        + lines[3:]
-    )
-
     send_game_report(
         game,
         report,
         finished=finished,
-        summary=summary,
         outcome=outcome
     )
 

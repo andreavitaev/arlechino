@@ -447,7 +447,7 @@ PREMIUM_EMOJI_IDS = { # словарь premium-эмодзи
     "🟢": "5217674305818636067", # слайм
     "🐾": "5217773060001674500", # неко
     "🐦": "5222091808531592670", # гарпия
-    #           синергии героев и святая магия
+    #           синергии героев
     "🌿": "5215476253225698511", # друид
     "🛡️": "5215332221497419870", # паладин
     "🥷": "5215692968685514784", # кунаичи
@@ -459,6 +459,8 @@ PREMIUM_EMOJI_IDS = { # словарь premium-эмодзи
     "💠": "5224440489922571003", # элементаль
     "🦋": "5215726727128463793", # Фея|Лиония    
     "🦊": "5226505196665876620", # Кицуне
+    "🥊": "5231072396168963423", # берсерк
+    "🪚": "5231281595436019556", # наёмник
     #           эффекты
     "☘️": "5229017653749795676", # Древо жизни
     "⚪️": "5228887387391702297", # Инь
@@ -470,6 +472,7 @@ PREMIUM_EMOJI_IDS = { # словарь premium-эмодзи
     "⚕️": "5224427123984345613", # воздаяние
     "🧃": "5224430220655765478", # зелье регенерации
     "🫟": "5224597123084888836", # отравление
+    "⚱️": "5231107129569486078", # хрупкий
     #           атаки
     "🌘": "5228887387391702297", # Восходящая луна
     "🌒": "5226654691592549592", # Нисходящая луна
@@ -796,6 +799,8 @@ class TelegramUI:
         "video": "send_video",
         "audio": "send_audio",
     }
+
+    split_text = staticmethod(split_about_text)
 
     def __init__(self, bot):
         self.bot = bot
@@ -1360,7 +1365,7 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
         if file_id:
             code = escape(file_id)
             text = f'Тип <code>{kind}</code>\n<code>{code}</code>'
-            if kind in ui.SEND_METHODS:
+            if kind in ui.SEND_METHODS or kind == "document":
                 text += f'\n\nДля <code>media.py</code>\n<code>("{kind}", "{code}")</code>'
         else:
             text = "Ответь командой <code>/file_id</code> на сообщение с файлом."
@@ -1490,7 +1495,7 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
             user = SimpleNamespace(id=OWNER_ID, first_name="Владелец бота", last_name=None, username=None)
         profile = profiles.get_profile(OWNER_ID)
         name = profiles.display_name(user)
-        identity = {"id": OWNER_ID, "race_key": profile.race_key, "class_key": profile.class_key}
+        identity = profile.identity(OWNER_ID)
         emoji = profiles.heros.player_emoji(identity)
         return user, profile, name, emoji, main.get("text") or (content if not fields else ""), bio.get("text") or ""
 

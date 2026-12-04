@@ -62,6 +62,22 @@ FIGHT_TURN_MEDIA = {
     "normal_attack_f2_flower": [("animation", "CgACAgIAAxkBAAPHawvN-uqEj9sj1hihE6roPYrKd4AAAhywAAKCQWFI6zMHPmQu4ZY9BA")],
     "ultimate_f2": [("animation", "CgACAgQAAxkBAAO3awvMZhWTGuGkqZp6UmO-r5A54jQAAkQKAALm6KRQ5oe87V98I4Q9BA")],
 }
+# ===== D12: ИСХОДНЫЕ ИЗОБРАЖЕНИЯ ДЛЯ СТИКЕРОВ =====
+# HTTPS-ссылка, ("photo", "file_id") или ("document", "file_id") для PNG с прозрачностью.
+D12_IMAGES = {
+    "d12_1": ("document", ""),
+    "d12_2": ("document", ""),
+    "d12_3": ("document", ""),
+    "d12_4": ("document", ""),
+    "d12_5": ("document", ""),
+    "d12_6": ("document", ""),
+    "d12_7": ("document", ""),
+    "d12_8": ("document", ""),
+    "d12_9": ("document", ""),
+    "d12_10": ("document", ""),
+    "d12_11": ("document", ""),
+    "d12_12": ("document", ""),
+}
 # ===== МЕДИА ПЕРЕХОДА МЕЖДУ ФАЗАМИ =====
 PHASE_TRANSITION_MEDIA = {
     2: [("video", "BAACAgIAAxkBAAOsawvK7lntaubLHxebSaml6GL93KgAAgmwAAKCQWFIUhvYvthOFog9BA"),],

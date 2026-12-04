@@ -186,7 +186,7 @@ def _keyboard(game_id, *rows):
 def _player(user, side):
     profile = profiles.get_profile(user.id)
     return {"id": user.id, "side": side, "tag": f'<a href="tg://user?id={user.id}">{escape(profiles.display_name(user))}</a>',
-            "race_key": profile.race_key, "class_key": profile.class_key,
+            "race_key": profile.race_key, "class_key": profile.class_key, "synergy_key": profile.synergy_key,
             "up": 0, "social_bonus_used": False, "previous_social_loss": False}
 
 
@@ -722,7 +722,7 @@ def _history_pages(game):
 
 def _potion_allowed(game, player):
     return not any((heros.profile_keys(p)[1] == 'cleric' and not heros.is_swamp_mage(p))
-                   or heros.profile_keys(p) == ('elf', 'warrior') for p in _team(game, player))
+                   or heros.has_synergy(p, "paladin") for p in _team(game, player))
 
 
 def _blocked(player, number):
@@ -741,7 +741,7 @@ def _fight_effect_lines(player, completed_turn):
             lines.append(f"{label}: {remaining} ход.{suffix}")
     lines.extend(heros.player_lines(heros.player_snapshot(player, completed_turn), heros.skill_title))
     light = _resource('wandering_light')
-    if light and heros.profile_keys(player) == ('slime', 'cleric'):
+    if light and heros.has_synergy(player, "fairy"):
         snapshot = light.player_snapshot(player, completed_turn)
         snapshot['regen_block_remaining'] = max(0, player.get('regen_block_until', 0) - completed_turn)
         lines.extend(light.player_lines(snapshot, heros.skill_title))
@@ -912,15 +912,15 @@ def _choices(game, player):
         title = heros.action_title(kind, action, player)
         title = heros.attack_marker(player, action) + title
         if heros.is_kitsune(player) and action.key == 'blade':
-            title += ' · вся мана'
+            title += " " + heros.game_text("cost_all_mana")
         elif action.cost:
-            title += f' · {action.cost} маны'
+            title += " " + heros.game_text("cost_mana", mana=action.cost)
         choices.append(dict(mode=action.key, title=title, key=key, kind='heal' if action.support else 'attack', cost=action.cost))
     if heros.life_tree_available(game, player, number):
-        choices.append(dict(mode='druid_life_tree', title=f'{heros.skill_title("druid_life_tree")} · {heros.LIFE_TREE_COST} маны',
-                            key='druid_life_tree', kind='support', description='Отправь ответом союзнику. Без ответа цель — ты.'))
+        choices.append(dict(mode='druid_life_tree', title=heros.game_text("skill_with_cost", skill=heros.skill_title("druid_life_tree"), mana=heros.LIFE_TREE_COST),
+                            key='druid_life_tree', kind='support', description=heros.game_text("support_reply_description")))
     if heros.shadow_clone_available(player, number):
-        choices.append(dict(mode='kunoichi_shadow_clone', title=f'{heros.skill_title("kunoichi_shadow_clone")} · 10 маны',
+        choices.append(dict(mode='kunoichi_shadow_clone', title=heros.game_text("skill_with_cost", skill=heros.skill_title("kunoichi_shadow_clone"), mana=heros.SHADOW_CLONE_COST),
                             key='kunoichi_shadow_clone', kind='support'))
     if race == 'beastfolk' and number >= player.get('dodge_ready', 0) and heros.skill_title('dodge'):
         choices.append(dict(mode='dodge', title=heros.skill_title('dodge'), key='dodge', kind='support'))
@@ -933,7 +933,7 @@ def _choices(game, player):
                 choices.append(dict(mode='absorb', title=f'{heros.skill_title("absorb")} {heros._plain_name(ally)}', key='absorb', kind='support', recipient=ally['id']))
     if _potion_allowed(game, player) and not _blocked(player, number) and player.get('potion_until', 0) < number and heros.skill_title('regen_potion'):
         choices.append(dict(mode='potion', title=heros.skill_title('regen_potion'), key='regen_potion', kind='support'))
-    if (race, kind) == ('slime', 'cleric'):
+    if heros.has_synergy(player, "fairy"):
         light, fairy = _resource('wandering_light'), _resource('lionia')
         if light and light.level(player) < light.stack_limit(player) and not _blocked(player, number) and heros.skill_title('wandering_light'):
             choices.append(dict(mode='light', title=heros.skill_title('wandering_light'), key='wandering_light', kind='support'))
@@ -944,6 +944,9 @@ def _choices(game, player):
                 for ally in _team(game, player):
                     if fairy.can_revive(ally):
                         choices.append(dict(mode='revive', title=f'{heros.skill_title("fairy_revive")} {heros._plain_name(ally)}', key='fairy_revive', kind='support', recipient=ally['id']))
+    target = _target(game, player, None)
+    if target and heros.mercenary_blocks_attack(player, target):
+        return [item for item in choices if item['mode'] in ('defense', 'dodge')]
     return choices
 
 
@@ -1123,6 +1126,9 @@ def confirm_skill(call):
         if not target:
             answer(call.id, 'Отправь навык ответом выбранному противнику.', show_alert=True)
             return
+        if item['mode'] not in ('basic', 'defense', 'dodge') and heros.mercenary_blocks_attack(player, target):
+            answer(call.id, heros.game_text('mercenary_bribable'), show_alert=True)
+            return
         if item['mode'] == 'druid_life_tree':
             recipient = _hero(game, reply_id) if reply_id is not None else player
             if not heros.life_tree_target(player, recipient, game['round_number']):
@@ -1253,7 +1259,7 @@ def _apply_support(game, player, item, won, roll, gap, report):
         elif mode == 'light' and (light := _resource('wandering_light')):
             light.activate(player)
             report['note'] = '✨ Получен огонёк.'
-    elif mode in ('double', 'revive') and heros.profile_keys(player) == ('slime', 'cleric'):
+    elif mode in ('double', 'revive') and heros.has_synergy(player, "fairy"):
         fairy, light = _resource('lionia'), _resource('wandering_light')
         if not fairy or not light:
             return
@@ -1286,12 +1292,17 @@ def _resolve_fight(game):
     bleed_before = {p['id']: p.get('bleed_until', 0) for p in game['players']}
     blocked_before = {p['id']: _blocked(p, number) for p in game['players']}
     for p in game['players']:
-        if light and heros.profile_keys(p) == ('slime', 'cleric'):
+        if light and heros.has_synergy(p, "fairy"):
             previous_lights[p['id']] = light.level(p)
     records = {}
     for p in pair:
         uid = p['id']
-        item = turn['actions'].get(str(uid), {'mode': 'basic', 'kind': 'attack', 'title': heros.skill_title('basic') or 'Обычная атака'})
+        item = turn['actions'].get(str(uid), {'mode': 'basic', 'kind': 'attack', 'title': heros.option_name('Названия способностей', 'basic')})
+        opponent = pair[1] if p is pair[0] else pair[0]
+        bribable = item['mode'] not in ('basic', 'defense', 'dodge') and heros.mercenary_blocks_attack(p, opponent)
+        intuition = item['mode'] == 'basic' and heros.has_synergy(p, 'mercenary')
+        if intuition or bribable:
+            item = {'mode': 'defense', 'kind': 'support', 'title': heros.skill_title('mercenary_intuition') if intuition else 'Защита'}
         action = heros._selected_action(p, item) if item['kind'] in ('attack', 'heal') else None
         if action and item['mode'] == 'oni' and action.key == 'veil':
             item = {**item, 'mode': 'veil', 'title': heros.attack_marker(p, action) + heros.action_title('assassin', action, p)}
@@ -1306,7 +1317,9 @@ def _resolve_fight(game):
         elif heros.is_elemental(p) and item['mode'] == 'basic':
             item = {**item, 'title': heros.attack_marker(p, action) + heros.skill_title('basic')}
         p['mana'] -= cost
-        records[uid] = {'item': item, 'action': action, 'report': {'hero_mana_spent': cost}, 'result': 'ничья', 'elemental_defense': elemental_defense}
+        records[uid] = {'item': item, 'action': action, 'report': {'hero_mana_spent': cost}, 'result': 'ничья', 'elemental_defense': elemental_defense, 'intuition': intuition, 'natural_roll': raw[uid]}
+        if bribable:
+            records[uid]['report']['mercenary_bribable'] = True
         if item['mode'] == 'druid_life_tree':
             heros.apply_life_tree(game, p, _hero(game, item.get('recipient')), number, records[uid]['report'])
         elif item['mode'] == 'kunoichi_shadow_clone':
@@ -1337,6 +1350,7 @@ def _resolve_fight(game):
             magical = bool(action.cost)
             base = heros.kitsune_attack_power(winner, action, heros.attack_power(action, gap, totals[wid]), number, rec['report'])
             damage = heros._hero_damage(winner, base, magical, opponent=loser)
+            damage = heros.critical_damage(winner, damage, gap, rec['report'])
             rec['own_attack_power'] = damage
             if bonus := heros.harpy_physical_bonus(winner, magical, opponent=loser):
                 rec['report']['harpy_damage_bonus'] = bonus
@@ -1349,6 +1363,8 @@ def _resolve_fight(game):
             damage = heros.swamp_boost_damage(winner, damage)
             hit = records[lid]
             hit['gap'] = gap
+            hit['main_comparison'] = True
+            hit['physical_hit'] = not magical and not heros.is_elemental(winner)
             if (light and hit['item']['mode'] == 'light' and not blocked_before[lid]
                     and light.level(loser) < light.stack_limit(loser)):
                 damage = light.reduce_damage(damage, hit['report'])
@@ -1373,7 +1389,7 @@ def _resolve_fight(game):
             if not hit['report'].get('paladin_protected_by') and hit['result'] == 'ничья':
                 hit['result'] = f'−{actual_loser} HP'
             if actual or mana_damage:
-                if heros.profile_keys(winner) == ('elf', 'warrior'):
+                if heros.has_synergy(winner, "paladin"):
                     level = heros.player_snapshot(winner, number-1)['retribution_level']
                     rec['report']['paladin_heal'] = sum(heros.restore_resource(p, 'hp', 1+level, healer=winner) for p in _team(game, winner, alive=True) if p is not winner)
                 if raw[wid] == 6 and heros.is_samurai(winner):
@@ -1397,7 +1413,7 @@ def _resolve_fight(game):
                 for p in ctx['allies']:
                     loss = before_counter[p['id']] - p['hp']
                     if loss:
-                        ctx.setdefault('neko_received', {}).setdefault(p['id'], []).append(f'🐱 Грация кошки от {heros.player_label(loser)}: −{loss} HP')
+                        ctx.setdefault('neko_received', {}).setdefault(p['id'], []).append(heros.game_text("skill_received", skill=escape(heros.option_name("Названия способностей", "neko_counter")), source=heros.player_label(loser), hp=loss))
                 heros.resolve_hidden_blades(ctx, loser)
                 heros.resolve_shadow_clones(ctx)
         elif rec.get('dodged'):
@@ -1470,8 +1486,7 @@ def _resolve_fight(game):
                 if restored:
                     effects.append(f'{escape(heros.skill_title("regen_potion"))}: ' + ', '.join(restored))
             if light and uid in previous_lights and not blocked:
-                healed = light.restore(p, min(previous_lights[uid], light.level(p)), False)
-                mana = heros.restore_resource(p, 'mana', min(previous_lights[uid], light.level(p)))
+                healed, mana = light.restore(p, min(previous_lights[uid], light.level(p)), False)
                 if healed or mana: effects.append(f'{escape(heros.skill_title("wandering_light"))}: +{healed} HP, +{mana} маны')
             # Существующая расовая регенерация и талант поглощения.
             heros.on_player_end(ctx, p, {'report': report, 'blocked': blocked, 'elemental_defense': bool(rec and rec.get('elemental_defense'))})

@@ -1,18 +1,13 @@
 # ==================== ЛИОНИЯ ====================
-from html import unescape
-from .heros import profile_keys, sacrifice_light, skill_title, unblock_resurrected # type: ignore
-from .heros import player_label, player_emoji, is_samurai # type: ignore
+from html import unescape, escape
+from .heros import has_synergy, profile_keys, sacrifice_light, skill_title, unblock_resurrected # type: ignore
+from .heros import player_label, player_emoji, is_samurai, game_text, option_name # type: ignore
 
 # ===== ПАРАМЕТРЫ =====
-DESCRIPTION = (
-    "Маленький дух. Что будет, если "
-    "отдать ему 3 блуждающих огонька?"
-)
 ROLL_VALUE = 1
 REVIVE_HP = 1
 DAMAGE_MULTIPLIER = 2
 LIGHT_COST = 3
-PROMPT = "Какую помощь попросить у Лионии?"
 
 EFFECT = {
     "prepare_attack": 15,
@@ -22,10 +17,10 @@ EFFECT = {
 
 # ===== ВАРИАНТЫ ДЕЙСТВИЯ =====
 def is_fairy(player):
-    return profile_keys(player) == ("slime", "cleric")
+    return has_synergy(player, "fairy")
 
 def light_cost(player):
-    return LIGHT_COST - (profile_keys(player) == ("elf", "mage"))
+    return LIGHT_COST - (has_synergy(player, "druid"))
 
 def is_empowered(ctx, player, target):
     return (
@@ -94,7 +89,7 @@ def opponent_choices(game, player, load_buff):
     if light.level(player) < light_cost(player):
         return choices
 
-    kunoichi = profile_keys(player) == ("beastfolk", "assassin")
+    kunoichi = has_synergy(player, "kunoichi")
     if kunoichi:
         if not player.get("lionia_guard"):
             choices.append({"label": skill_title("lionia_guard"), "mode": "guard"})
@@ -151,7 +146,7 @@ def apply_support(ctx, player, choice, report):
             report["lionia_failed"] = True
             return
     elif mode == "guard":
-        if profile_keys(player) != ("beastfolk", "assassin") or player.get("lionia_guard"):
+        if not has_synergy(player, "kunoichi") or player.get("lionia_guard"):
             report["lionia_failed"] = True
             return
     else:
@@ -207,7 +202,7 @@ def on_player_start(ctx, player, target):
     if report:
         target["report"].update(report)
         if player["hp"] <= 0:
-            target.update(skip_comparison=True, result="герой пал от проклятья феи")
+            target.update(skip_comparison=True, result=game_text('fairy_curse_fallen', effect=escape(option_name("Эффекты", "fairy_curse"))))
 
 # ===== ВОСКРЕШЕНИЕ =====
 def on_turn_start(game):
@@ -258,45 +253,43 @@ def player_snapshot(player, completed_turn):
 # ===== ОТОБРАЖЕНИЕ =====
 def player_lines(data, title):
     fairy = data.get("fairy_support") or data.get("fairy_double") or data.get("fairy_double_used")
-    name = title("fairy" if fairy else "lionia")
+    name = escape(option_name("Названия способностей", "fairy" if fairy else "lionia"))
     lines = []
 
     if spent := data.get("lionia_spent"):
-        lines.append(f"{name}: −{spent} накопления")
+        lines.append(game_text('lionia_spent', skill=name, amount=spent))
 
     if borrowed := data.get("fairy_borrowed_light"):
-        lines.append(f"Огоньки союзников: −{borrowed} накопления")
+        lines.append(game_text('fairy_borrowed_light', amount=borrowed))
 
     if data.get("lionia_target"):
         lines.append(
-            f'Воскрешение в следующем ходе: '
-            f'{data["lionia_target"]}'
+            game_text('lionia_target', target=data["lionia_target"])
         )
 
     if data.get("lionia_failed"):
-        lines.append(f"{name}: действие недоступно или не хватило огоньков")
+        lines.append(game_text('lionia_failed', skill=name))
 
     if data.get("lionia_revive_turn"):
-        lines.append(f"{name}: ожидается воскрешение")
+        lines.append(game_text('lionia_revive_pending', skill=name))
 
     if data.get("lionia_revived"):
-        lines.append(f"{name}: воскрешён")
+        lines.append(game_text('lionia_revived', skill=name))
 
     if data.get("lionia_double"):
         lines.append(
-            f"{name}: следующий успешный удар "
-            f"×{DAMAGE_MULTIPLIER}"
+            game_text('lionia_double', skill=name, multiplier=DAMAGE_MULTIPLIER)
         )
 
     if data.get("lionia_guard"):
-        lines.append("Лиония защитит от следующего смертельного удара.")
+        lines.append(game_text('lionia_guard', skill=escape(option_name("Названия способностей", "lionia"))))
 
     if data.get("lionia_used"):
-        text = f"{name}: урон ×{DAMAGE_MULTIPLIER}"
+        text = game_text('lionia_used', skill=name, multiplier=DAMAGE_MULTIPLIER)
         if "lionia_damage_before" in data and "lionia_damage_after" in data:
             text += f' ({data["lionia_damage_before"]} → {data["lionia_damage_after"]})'
         elif data.get("fairy_curse_hit"):
-            text += " (не складывается с проклятьем феи)"
+            text += " " + game_text('lionia_curse_conflict', effect=escape(option_name("Эффекты", "fairy_curse")))
         lines.append(text)
 
     return lines

@@ -1,13 +1,13 @@
 # ==================== БЛУЖДАЮЩИЙ ОГОНЁК ====================
 from random import randrange
-from .heros import restore_resource, scale, is_samurai # type: ignore
+from html import escape
+from .heros import has_synergy, restore_resource, scale, is_samurai, is_elemental, game_text, option_name # type: ignore
 
-DESCRIPTION = "Накопление восстанавливает HP и 1 ману за ход."
 RATES = (0, 1, 3, 5)
 CLASSLESS_HUMAN_RATES = (0, 1, 3, 10, 11, 12)
 
 def rates(player):
-    if player.get("race_key") == "human" and player.get("class_key") == "none":
+    if has_synergy(player, "traveler"):
         return CLASSLESS_HUMAN_RATES
     return (*RATES, 6) if player.get("absorbed", {}).get("talent") == "druid" else RATES
 
@@ -32,9 +32,13 @@ def can_activate(player, turn_number, load_buff):
 def activate(player):
     player["wandering_light"] = min(stack_limit(player), level(player) + 1)
 
+def mana_rate(player, value):
+    base = 2 * value + 1 if value > 0 else 0
+    return scale(base, 150) if is_elemental(player) else base
+
 def restore(player, previous_level, blocked):
     if blocked or player["hp"] <= 0 or is_samurai(player):
-        return 0
+        return 0, 0
 
     healed = min(
         rates(player)[previous_level],
@@ -42,7 +46,10 @@ def restore(player, previous_level, blocked):
     )
 
     player["hp"] += healed
-    return healed
+    # Новые накопления не восстанавливают ману в ход получения;
+    # потраченные накопления не участвуют в восстановлении.
+    mana = restore_resource(player, "mana", mana_rate(player, min(previous_level, level(player))))
+    return healed, mana
 
 # ===== СОБЫТИЯ БОЯ =====
 EFFECT = {
@@ -90,15 +97,12 @@ def on_damage(ctx, target):
 
 def on_player_end(ctx, player, target):
     blocked = target.get("blocked", False)
-    target["report"]["light_healed"] = restore(
+    healed, mana = restore(
         player,
         min(target["previous_level"], stack_limit(player)),
         blocked,
     )
-    if player["hp"] > 0 and not blocked:
-        target["report"]["light_mana"] = restore_resource(
-            player, "mana", min(target["previous_level"], level(player)), regeneration=True
-        )
+    target["report"].update(light_healed=healed, light_mana=mana)
 
 def player_snapshot(player, completed_turn):
     value = level(player)
@@ -107,30 +111,25 @@ def player_snapshot(player, completed_turn):
         "light_level": value,
         "light_limit": stack_limit(player),
         "light_rate": rates(player)[value],
-        "light_mana_rate": value,
+        "light_mana_rate": mana_rate(player, value),
     }
 
 # ===== ОТОБРАЖЕНИЕ =====
 def player_lines(data, title):
     lines = []
-    name = title("wandering_light")
+    name = escape(option_name("Названия способностей", "wandering_light"))
 
     if data.get("light_lost"):
-        lines.append(f"{name}: −1 накопление")
+        lines.append(game_text('light_lost', skill=name))
     if data.get("light_protection_triggered"):
-        lines.append(f'Свет сквозь тьму: −70% входящего урона (предотвращено {data["light_protected"]})')
+        lines.append(game_text('light_protected', skill=escape(option_name("Названия способностей", "light_through_darkness")), damage=data["light_protected"]))
     if data.get("light_preserved"):
-        lines.append("Свет сквозь тьму: огонёк сохранён")
+        lines.append(game_text('light_preserved', skill=escape(option_name("Названия способностей", "light_through_darkness"))))
 
     value = data.get("light_level", 0)
 
     if value:
-        text = (
-            f'{name}: {value}/{data.get("light_limit", len(RATES) - 1)} '
-            f'(+{data["light_rate"]} HP/ход'
-            + (f', +{data["light_mana_rate"]} маны/ход' if data.get("light_mana_rate") else "")
-            + ")"
-        )
+        text = game_text('light_status', skill=name, level=value, limit=data.get("light_limit", len(RATES) - 1), hp=data["light_rate"], mana_text=game_text("light_mana_suffix", mana=data["light_mana_rate"]) if data.get("light_mana_rate") else "")
 
         if data.get("regen_block_remaining"):
             text = f"<s>{text}</s>"
@@ -138,19 +137,17 @@ def player_lines(data, title):
         lines.append(text)
 
     if data.get("light_healed"):
-        lines.append(f'Регенерация: +{data["light_healed"]} HP')
+        lines.append(game_text('light_healed', hp=data["light_healed"]))
 
     if data.get("light_mana"):
-        lines.append(f'Огоньки: +{data["light_mana"]} маны')
+        lines.append(game_text('light_mana', skill=name, mana=data["light_mana"]))
 
     return lines
 
 # ===== ДЕЙСТВИЕ СОПЕРНИКА =====
 ACTION_KIND = "light"
-ACTION_LABEL = "Помощь духа?"
-PROMPT = "Кажется, кто-то решил вам помочь. Но кто?"
 
 def opponent_choices(game, player, load_buff):
-    return [{"label": "Подтвердить"}] if can_activate(
+    return [{"label": game_text('confirm_action')}] if can_activate(
         player, game["turn"]["number"], load_buff
     ) else []

@@ -8,23 +8,21 @@ import re
 # ==================== РАСЫ И КЛАССЫ ====================
 @dataclass(frozen=True)
 class Race:
-    name: str
     emoji: str
     base_mana: int
 
 DEFAULT_RACE = "human"
 
 RACES = {
-    "human": Race("Человек", "👤", 30),
-    "slime": Race("Слизь", "🟢", 40),
-    "beastfolk": Race("Зверочеловек", "🐾", 20),
-    "elf": Race("Эльф", "🧝", 50),
-    "harpy": Race("Гарпия", "🐦", 30),
+    "human": Race("👤", 30),
+    "slime": Race("🟢", 40),
+    "beastfolk": Race("🐾", 20),
+    "elf": Race("🧝", 50),
+    "harpy": Race("🐦", 30),
 }
 
 @dataclass(frozen=True)
 class CharacterClass:
-    name: str
     physical_actions: int
     magic_actions: int
     healing_actions: int = 0
@@ -32,11 +30,11 @@ class CharacterClass:
 DEFAULT_CLASS = "none"
 
 CLASSES = {
-    "none": CharacterClass("Без класса", 2, 2),
-    "warrior": CharacterClass("Воин", 3, 1),
-    "mage": CharacterClass("Маг", 1, 3),
-    "cleric": CharacterClass("Клирик", 1, 3, 2),
-    "assassin": CharacterClass("Ассасин", 2, 2),
+    "none": CharacterClass(2, 2),
+    "warrior": CharacterClass(3, 1),
+    "mage": CharacterClass(1, 3),
+    "cleric": CharacterClass(1, 3, 2),
+    "assassin": CharacterClass(2, 2),
 }
 
 PHASE_HP = {1: 50, 2: 75}
@@ -44,27 +42,27 @@ PHASE_HP = {1: 50, 2: 75}
 @dataclass(frozen=True)
 class Synergy:
     thumbnail_key: str
-    name: str
     emoji: str
 
 SYNERGIES = {
-    ("elf", "mage"): Synergy("druid", "Друид", "🌿"),
-    ("elf", "warrior"): Synergy("paladin", "Паладин", "🛡️"),
-    ("beastfolk", "cleric"): Synergy("neko", "Неко", "🐱"),
-    ("beastfolk", "warrior"): Synergy("kitsune", "Кицуне", "🦊"),
-    ("beastfolk", "assassin"): Synergy("kunoichi", "Кунаичи", "🥷"),
-    ("harpy", "cleric"): Synergy("swamp_mage", "Болотный маг", "🐦‍⬛"),
-    ("slime", "mage"): Synergy("elemental", "Элементаль", "💠"),
-    ("slime", "cleric"): Synergy("fairy", "Фея", "🦋"),
-    ("human", "assassin"): Synergy("samurai", "Самурай", "🗡️"),
-    ("human", "none"): Synergy("traveler", "Путник", "🧭"),
+    ("elf", "mage"): Synergy("druid", "🌿"),
+    ("elf", "warrior"): Synergy("paladin", "🛡️"),
+    ("beastfolk", "cleric"): Synergy("neko", "🐱"),
+    ("beastfolk", "warrior"): Synergy("kitsune", "🦊"),
+    ("beastfolk", "assassin"): Synergy("kunoichi", "🥷"),
+    ("harpy", "cleric"): Synergy("swamp_mage", "🐦‍⬛"),
+    ("slime", "mage"): Synergy("elemental", "💠"),
+    ("slime", "cleric"): Synergy("fairy", "🦋"),
+    ("human", "assassin"): Synergy("samurai", "🗡️"),
+    ("human", "none"): Synergy("traveler", "🧭"),
+    ("human", "warrior"): Synergy("berserker", "🥊"),
 }
-SLIMELETTE = Synergy("slimelette", "Слаймолетта", "🔵")
+MERCENARY = Synergy("mercenary", "🔖")
+SLIMELETTE = Synergy("slimelette", "🔵")
 
 @dataclass(frozen=True)
 class Action:
     key: str
-    label: str
     power: tuple[int, int, int]
     cost: int = 0
     healing: str = ""
@@ -74,39 +72,38 @@ class Action:
     def support(self):
         return bool(self.healing or self.boost)
 
-ATTACK = Action("basic", "Обычная атака", (1, 5, 8))
-ELEMENTAL_ATTACK = Action("basic", "Обычная атака", ATTACK.power, 1)
-SAMURAI_ONI = Action("oni", "👹 Последний Они - Закат", (3, 6, 8), 8)
-SWAMP_BOOST = Action("heal", "Воля Болотной хозяйки", (50, 50, 50), 5, boost=True)
+ATTACK = Action("basic", (1, 5, 8))
+ELEMENTAL_ATTACK = Action("basic", ATTACK.power, 1)
+MERCENARY_INTUITION = Action("basic", (0, 0, 0))
+SAMURAI_ONI = Action("oni", (3, 6, 8), 8)
+SWAMP_BOOST = Action("heal", (50, 50, 50), 5, boost=True)
 ACTIONS = {
     "none": (
-        ATTACK, Action("push", "Сильный выпад", (2, 5, 7)),
-        Action("spark", "Искра", (3, 6, 8), 4),
-        Action("burst", "Магический импульс", (4, 7, 10), 8),
+        ATTACK, Action("push", (2, 5, 7)),
+        Action("spark", (3, 6, 8), 4),
+        Action("burst", (4, 7, 10), 8),
     ),
     "warrior": (
-        ATTACK, Action("slash", "Рубящий удар", (2, 5, 9)),
-        Action("break", "Сокрушительный удар", (1, 4, 10)),
-        Action("blade", "Зачарованный клинок", (3, 5, 7), 5),
+        ATTACK, Action("slash", (2, 5, 9)),
+        Action("break", (1, 4, 10)),
+        Action("blade", (3, 5, 7), 5),
     ),
     "mage": (
-        ATTACK, Action("spark", "Искра", (3, 5, 7), 4),
-        Action("wave", "Чародейская волна", (4, 7, 9), 7),
-        Action("storm", "Магическая буря", (5, 8, 11), 10),
+        ATTACK, Action("spark", (3, 5, 7), 4),
+        Action("wave", (4, 7, 9), 7),
+        Action("storm", (5, 8, 11), 10),
     ),
     "cleric": (
-        ATTACK, Action("ray", "Луч света", (3, 5, 8), 5),
-        Action("heal", "Исцеление", (5, 10, 15), 5, "hp"),
-        Action("prayer", "Молитва обновления", (7, 13, 20), 4, "mana"),
+        ATTACK, Action("ray", (3, 5, 8), 5),
+        Action("heal", (5, 10, 15), 5, "hp"),
+        Action("prayer", (7, 13, 20), 4, "mana"),
     ),
     "assassin": (
-        ATTACK, Action("cut", "Быстрый порез", (1, 3, 5)),
-        Action("shade", "Теневой укол", (3, 5, 7), 3),
-        Action("veil", "Теневой разрез", (3, 6, 8), 8),
+        ATTACK, Action("cut", (1, 3, 5)),
+        Action("shade", (3, 5, 7), 3),
+        Action("veil", (3, 6, 8), 8),
     ),
 }
-DESCRIPTION = "Выбери атаку, лечение или расовое действие."
-PROMPT = "Какое действие выполнит герой?"
 ROLL_VALUE = 1
 EFFECT = {
     "on_player_start": 25, 
@@ -154,36 +151,39 @@ def fields(*path):
 def option_enabled(section, choices, key):
     return key in choices and bool(fields(section).get(key))
 
-def option_name(section, key, fallback):
-    return " ".join(fields(section).get(key, "").split()) or fallback
+def option_name(section, key):
+    return " ".join(fields(section).get(key, "").split()) or key
 
 def skill_title(key):
     return " ".join(fields("Названия способностей").get(key, "").split())
 
 def effect_title(key):
-    """Общие названия эффектов; старый раздел поддерживается для совместимости."""
-    defaults = {
-        "holy": "💫 Святая магия", "stone_magic": "🪨 Магия камня",
-        "retribution": "⚕️ Воздаяние", "poison": "🫟 Отравление",
-        "geo": "🪨 Гео", "bleeding": "🩸 Кровотечение",
-        "life_debt": "♨️ Долг жизни", "fairy_curse": "🪬 Проклятье феи",
-        "shadow_magic": "🐈‍⬛ Теневая магия",
-        "yin": "⚪️ Инь", "yang": "⚫️ Ян",
-        "crystallization": "💠 Кристаллизация", "kitsune_discord": "Хатё — нарушение гармонии",
-    }
-    return option_name("Эффекты", key, option_name("Синергии", key, defaults.get(key, key)))
+    return option_name("Эффекты", key)
+
+
+def game_text(key, *, social=False, **values):
+    """Игровые шаблоны из каталога. Значения для HTML экранирует вызывающий код."""
+    section = "Социальные сообщения" if social else "Боевые сообщения"
+    template = fields(section).get(key, "")
+    if not template:
+        return f"[{key}]"
+    try:
+        return template.format(**values)
+    except (KeyError, IndexError, ValueError, AttributeError, TypeError) as error:
+        print(f"Ошибка шаблона {section}/{key}: {error}")
+        return f"[{key}]"
 
 
 def action_key(kind, action, player=None):
     if action.key == "basic":
-        return "basic"
+        return "mercenary_intuition" if player is not None and has_synergy(player, "mercenary") else "basic"
     if player is not None and is_kitsune(player):
         return f"kitsune_{action.key}"
     if action.key == "oni":
         return "samurai_oni"
     if action.key in ("ray", "heal") and player is not None and is_swamp_mage(player):
         return f"swamp_mage_{action.key}"
-    if player is not None and profile_keys(player) == ("elf", "mage"):
+    if player is not None and has_synergy(player, "druid"):
         return f"druid_{action.key}"
     return f"{kind}_{action.key}"
 
@@ -193,15 +193,17 @@ def action_title(kind, action, player=None):
 def available_actions(kind, player=None):
     enabled = option_enabled("Классы", CLASSES, kind)
     actions = ACTIONS[kind]
-    if player is not None and is_elemental(player):
+    if player is not None and has_synergy(player, "mercenary"):
+        actions = (MERCENARY_INTUITION, *actions[1:])
+    elif player is not None and is_elemental(player):
         actions = (ELEMENTAL_ATTACK, *actions[1:])
     elif player is not None and is_swamp_mage(player):
         actions = tuple(SWAMP_BOOST if action.key == "heal" else action for action in actions)
     elif player is not None and is_kitsune(player):
-        # В анкете показываем весь класс, в бою Цзэн доступен только с метками и маной.
+        # В анкете показываем весь класс, в бою Цзэн требует метку и не менее 10 маны.
         live = "mana" in player
-        ready = not live or (player["mana"] > 0 and (player.get("kitsune_yin") or player.get("kitsune_yang")))
-        actions = tuple(Action("blade", "Цзэн", (5, 30, 30), player.get("mana", 1)) if a.key == "blade" else a
+        ready = not live or (player["mana"] >= 10 and (player.get("kitsune_yin") or player.get("kitsune_yang")))
+        actions = tuple(Action("blade", (5, 30, 30), player.get("mana", 1)) if a.key == "blade" else a
                         for a in actions if a.key != "blade" or ready)
     elif player is not None and samurai_oni_ready(player) and skill_title("samurai_oni"):
         actions = tuple(SAMURAI_ONI if action.key == "veil" else action for action in actions)
@@ -209,11 +211,11 @@ def available_actions(kind, player=None):
             if (enabled or action.key == "basic") and action_title(kind, action, player)]
 
 def is_elemental(player):
-    return profile_keys(player) == ("slime", "mage")
+    return has_synergy(player, "elemental")
 
 
 def is_swamp_mage(player):
-    return profile_keys(player) == ("harpy", "cleric")
+    return has_synergy(player, "swamp_mage")
 
 
 def attack_marker(player, action):
@@ -223,15 +225,15 @@ def attack_marker(player, action):
             "holy" if action and is_holy_attack(player, action) else None))
     if not key:
         return ""
-    marker = effect_title(key).split()[0]
-    return marker + " " if not marker[0].isalnum() else ""
+    marker = effect_title(key).split()
+    return marker[0] + " " if marker and not marker[0][0].isalnum() else ""
 
 
 def is_holy_attack(player, action):
     return (
         bool(action.cost) and not action.support
         and profile_keys(player)[0] != "harpy"
-        and profile_keys(player) in (("elf", "mage"), ("elf", "warrior"), ("beastfolk", "cleric"))
+        and has_synergy(player, "druid", "paladin", "neko")
     )
 
 def choice_key(effect, player, choice):
@@ -240,7 +242,7 @@ def choice_key(effect, player, choice):
         action = _selected_action(player, choice)
         return action_key(profile_keys(player)[1], action, player) if action else mode
     if effect == "lionia":
-        prefix = "fairy" if profile_keys(player) == ("slime", "cleric") else "lionia"
+        prefix = "fairy" if has_synergy(player, "fairy") else "lionia"
         return f"{prefix}_{mode}"
     if effect in ("scarlet_bind", "flower_cover"):
         return f"{effect}_{mode}"
@@ -249,41 +251,72 @@ def choice_key(effect, player, choice):
 def category_emoji(race_key):
     return RACES.get(race_key, RACES[DEFAULT_RACE]).emoji
 
+def candidate_synergy(race, kind, user_id=None, *, selected=None):
+    if (race, kind) == ("beastfolk", "warrior"):
+        if user_id is None and selected == "mercenary":
+            return MERCENARY  # Снимок анкеты или истории без ID.
+        if user_id is not None and user_id != OWNER_ID:
+            return MERCENARY
+    return SYNERGIES.get((race, kind))
+
+
+def synergy_catalog_key(race, kind, synergy):
+    if synergy is SLIMELETTE:
+        return "slimelette"
+    if synergy is MERCENARY:
+        return "mercenary"
+    return f"{race}_{kind}"
+
+
+def selected_synergy(player):
+    race, kind = profile_keys(player)
+    selected = player.get("synergy_key")
+    synergy = candidate_synergy(race, kind, player.get("id"), selected=selected)
+    if not synergy:
+        return None
+    if selected is None:
+        # Старые анкеты и сохранённые бои сохраняют прежний путь.
+        return synergy if synergy.thumbnail_key not in ("mercenary", "berserker") else None
+    return synergy if selected == synergy.thumbnail_key else None
+
+
+def has_synergy(player, *keys):
+    synergy = selected_synergy(player)
+    return bool(synergy and synergy.thumbnail_key in keys)
+
+
 def player_synergy(player):
     if player.get("evolved") or player.get("absorbed", {}).get("evolved"):
         return SLIMELETTE
-    return SYNERGIES.get(profile_keys(player))
+    return selected_synergy(player)
+
 
 def player_class_name(player):
     race, kind = profile_keys(player)
     synergy = player_synergy(player)
     if synergy:
-        key = "slimelette" if synergy is SLIMELETTE else f"{race}_{kind}"
-        return option_name("Синергии", key, synergy.name)
+        return option_name("Синергии", synergy_catalog_key(race, kind, synergy))
     if kind == DEFAULT_CLASS:
         return ""
-    return option_name("Классы", kind, CLASSES[kind].name)
+    return option_name("Классы", kind)
+
 
 def player_emoji(player):
     synergy = player_synergy(player)
     return synergy.emoji if synergy else category_emoji(profile_keys(player)[0])
 
+
 def player_label(player):
     return f'{player_emoji(player)} {player["tag"]}'
+
 
 def profile_keys(player):
     race = player.get("race_key")
     kind = player.get("class_key")
-    if not kitsune_choice_allowed(player.get("id"), race, kind):
-        kind = DEFAULT_CLASS
     return (
         race if option_enabled("Расы", RACES, race) else DEFAULT_RACE,
         kind if option_enabled("Классы", CLASSES, kind) else DEFAULT_CLASS,
     )
-
-def kitsune_choice_allowed(user_id, race, kind):
-    # Без ID — описание каталога, а не конкретный игрок.
-    return (race, kind) != ("beastfolk", "warrior") or user_id is None or user_id == OWNER_ID
 
 def scale(value, *modifiers):
     numerator, denominator = value, 1
@@ -308,14 +341,14 @@ def harpy_physical_bonus(player, magical, *, opponent=None, versus_character=Fal
         return 5
     return 10 if opponent is not None and profile_keys(opponent)[1] == "warrior" else 0
 
-def limits(race, kind, phase, *, mana_bonus=0):
+def limits(race, kind, phase, *, mana_bonus=0, synergy=None):
     hp = scale(
         PHASE_HP[phase],
         75 if race == "elf" else 100,
-        150 if (race, kind) == ("elf", "warrior") else 100,
-        75 if (race, kind) == ("slime", "mage") else 100,
+        150 if synergy == "paladin" else 100,
+        75 if synergy == "elemental" else 100,
     )
-    if (race, kind) == ("elf", "warrior"):
+    if synergy == "paladin":
         hp += 50
     mana = scale(
         RACES[race].base_mana,
@@ -334,22 +367,23 @@ def prepare_player(player, phase, *, entering=False, changing_phase=False, game=
     race, kind = profile_keys(player)
     # Без боевого контекста (например, анкета) — обычный максимум маны.
     bonus = harpy_mana_bonus(player, game)
-    hp, mana = limits(race, kind, phase, mana_bonus=bonus)
+    synergy = selected_synergy(player)
+    hp, mana = limits(race, kind, phase, mana_bonus=bonus, synergy=synergy.thumbnail_key if synergy else "")
     if race == "harpy":
         player["harpy_mana_bonus"] = bonus
     else:
         player.pop("harpy_mana_bonus", None)
     changed_profile = (race, kind) != (player.get("race_key"), player.get("class_key"))
-    player.update(race_key=race, class_key=kind)
-    if (race, kind) == ("slime", "mage"):
+    player.update(race_key=race, class_key=kind, synergy_key=synergy.thumbnail_key if synergy else "")
+    if has_synergy(player, "elemental"):
         player.pop("absorbed", None)
         player.pop("evolved", None)
     else:
         player.pop("crystal_marks", None)
-    if (race, kind) != ("beastfolk", "warrior"):
+    if not has_synergy(player, "kitsune"):
         for key in ("kitsune_yin", "kitsune_yang", "kitsune_guard_turn", "kitsune_blood_loss", "kitsune_yin_penalty_turn"):
             player.pop(key, None)
-    if (race, kind) == ("human", "assassin"):
+    if has_synergy(player, "samurai"):
         # Старые накопления не должны обходить новый запрет.
         player.pop("wandering_light", None)
         player.pop("lionia_guard", None)
@@ -358,12 +392,12 @@ def prepare_player(player, phase, *, entering=False, changing_phase=False, game=
     else:
         player.pop("samurai_debt", None)
         player.pop("samurai_debt_character_turn", None)
-    if (race, kind) != ("beastfolk", "assassin"):
+    if not has_synergy(player, "kunoichi"):
         player.pop("shadow_clone", None)
         player.pop("shadow_clone_ready", None)
-    if (race, kind) != ("beastfolk", "cleric"):
+    if not has_synergy(player, "neko"):
         player.pop("neko_redirect_ready", None)
-    if (race, kind) != ("elf", "warrior"):
+    if not has_synergy(player, "paladin"):
         player.pop("retribution_level", None)
         player.pop("retribution_until", None)
     if entering:
@@ -378,9 +412,9 @@ def prepare_player(player, phase, *, entering=False, changing_phase=False, game=
             player["max_mana"] = mana
             if race != "slime":
                 player.pop("absorbed", None)
-        elif (race, kind) == ("elf", "warrior") and player["max_hp"] != hp:
+        elif has_synergy(player, "paladin") and player["max_hp"] != hp:
             adjust_max_hp(player, hp)
-        if (race, kind) == ("slime", "mage") and player["max_hp"] != hp:
+        if has_synergy(player, "elemental") and player["max_hp"] != hp:
             adjust_max_hp(player, hp)
         if race == "harpy" and not changed_profile:
             # При изменении состава сохраняем уже потраченную ману.
@@ -400,7 +434,7 @@ SAMURAI_DEBT_MAX = 3
 
 
 def is_samurai(player):
-    return profile_keys(player) == ("human", "assassin")
+    return has_synergy(player, "samurai")
 
 
 def samurai_debt(player):
@@ -422,7 +456,7 @@ def gain_samurai_debt(player, *, character_turn=None):
 
 def life_debt_line(level, maximum=10):
     filled = max(0, min(maximum, int(level)))
-    return "𝕃𝕚𝕗𝕖'𝕤 𝕡𝕦𝕣𝕡𝕠𝕤𝕖: " + "█" * filled + "░" * (maximum - filled)
+    return game_text("life_debt_scale", bar="█" * filled + "░" * (maximum - filled))
 
 
 def samurai_oni_ready(player):
@@ -476,9 +510,9 @@ def lose_hp(target, amount, *, enemy_damage=False):
 
 def hp_line(data, *, label="𝐇𝐏"):
     """Потери HP за ход, если они были; старые снимки без потерь совместимы."""
-    line = f'{label}: {data["hp"]} / {data["max_hp"]}'
+    line = game_text("hp_status", label=label, hp=data["hp"], max_hp=data["max_hp"])
     if lost := data.get("hp_lost", 0):
-        line += f" | -{lost} HP"
+        line += " " + game_text("hp_lost_suffix", hp=lost)
     return line
 
 
@@ -513,10 +547,10 @@ def _plain_name(player):
     return unescape(player["tag"].split(">", 1)[-1].removesuffix("</a>"))
 
 def _bonus_kind(ally):
-    return {
-        ("elf", "warrior"): "paladin", ("elf", "mage"): "druid",
-        ("beastfolk", "assassin"): "kunoichi", ("slime", "cleric"): "fairy",
-    }.get(profile_keys(ally), profile_keys(ally)[1])
+    synergy = selected_synergy(ally)
+    if synergy and synergy.thumbnail_key in ("paladin", "druid", "kunoichi", "fairy"):
+        return synergy.thumbnail_key
+    return profile_keys(ally)[1]
 
 def opponent_choices(game, player, load_buff):
     race, kind = profile_keys(player)
@@ -528,7 +562,7 @@ def opponent_choices(game, player, load_buff):
         if action.key == "basic" or action.cost > player["mana"]:
             continue
         prefix = attack_marker(player, action)
-        price = " · вся мана" if is_kitsune(player) and action.key == "blade" else f" · {action.cost} маны" if action.cost else ""
+        price = " " + game_text('cost_all_mana') if is_kitsune(player) and action.key == "blade" else " " + game_text('cost_mana', mana=action.cost) if action.cost else ""
         choices.append({
             "label": f"{prefix}{action_title(kind, action, player)}{price}", "mode": action.key,
             "kind": "healing" if action.support else "hero_attack",
@@ -536,20 +570,20 @@ def opponent_choices(game, player, load_buff):
         })
 
     if life_tree_available(game, player, number):
-        choices.append({"label": f'{skill_title("druid_life_tree")} · {LIFE_TREE_COST} маны',
+        choices.append({"label": game_text('skill_with_cost', skill=skill_title("druid_life_tree"), mana=LIFE_TREE_COST),
                         "mode": "druid_life_tree", "kind": "defense", "roll": True, "reply_target": True})
 
     if shadow_clone_available(player, number):
-        choices.append({"label": f'{skill_title("kunoichi_shadow_clone")} · 10 маны',
+        choices.append({"label": game_text('skill_with_cost', skill=skill_title("kunoichi_shadow_clone"), mana=SHADOW_CLONE_COST),
                         "mode": "kunoichi_shadow_clone", "kind": "defense", "roll": True})
 
-    if race == "beastfolk" and number >= player.get("dodge_ready", 0):
+    if race == "beastfolk" and number >= player.get("dodge_ready", 0) and skill_title("dodge"):
         choices.append({"label": skill_title("dodge"), "mode": "dodge", "kind": "dodge", "roll": True})
 
-    if race == "elf" and player["mana"] < player["max_mana"]:
-        choices.append({"label": f'{skill_title("focus")} · до 4 маны', "mode": "focus", "kind": "focus", "roll": True})
+    if race == "elf" and player["mana"] < player["max_mana"] and skill_title("focus"):
+        choices.append({"label": game_text('focus_choice', skill=skill_title("focus")), "mode": "focus", "kind": "focus", "roll": True})
 
-    if race == "slime" and not is_elemental(player) and not player.get("absorbed"):
+    if race == "slime" and not is_elemental(player) and not player.get("absorbed") and skill_title("absorb"):
         claimed = {
             p["absorbed"]["ally_id"] for p in game["players"] if p.get("absorbed")
         }
@@ -590,6 +624,9 @@ def on_player_start(ctx, player, target):
             target["elemental_basic"] = True
             return
     if record.get("effect_id") != "hero_action":
+        if target["action_kind"] == "dice" and has_synergy(player, "mercenary"):
+            target.update(defense_only=True, intuition=True,
+                          hero_action_title=skill_title("mercenary_intuition"))
         if target["action_kind"] == "dice" and not skill_title("basic"):
             target["defense_only"] = True
         return
@@ -622,9 +659,9 @@ def on_player_start(ctx, player, target):
     elif mode == "dodge":
         player["dodge_ready"] = turn["number"] + 2
         if target["opponent_roll"] > 3:
-            target.update(skip_comparison=True, result="полностью уклонился")
+            target.update(skip_comparison=True, result=game_text('dodge_success'))
         else:
-            target["result"] = "уклонение не удалось"
+            target["result"] = game_text('dodge_failed')
     elif mode == "absorb" and not is_elemental(player):
         ally = next((p for p in ctx["game"]["players"] if p["id"] == choice["target_id"]), None)
         claimed = any(
@@ -637,9 +674,9 @@ def on_player_start(ctx, player, target):
                 "evolved": profile_keys(ally)[0] in ("human", "slime"),
             }
             player["hp"] = player["max_hp"]
-            target.update(skip_comparison=True, result=f'поглощён союзник {player_label(ally)}')
+            target.update(skip_comparison=True, result=game_text('absorb_success', target=player_label(ally)))
         else:
-            target["result"] = "поглощение не удалось"
+            target["result"] = game_text('absorb_failed')
 
 def modify_comparison(ctx, player, target):
     raw = target["opponent_roll"]
@@ -664,7 +701,7 @@ def _hero_damage(player, damage, magical, *, opponent=None, versus_character=Fal
     talent = player.get("absorbed", {}).get("talent")
     race_bonus = (150 if magical else 50) if race == "elf" else 100
     class_bonus = 110 if kind == "mage" and magical else 125 if kind == "warrior" and not magical else 100
-    if kind == "assassin" and race != "human":
+    if kind == "assassin" and not is_samurai(player):
         class_bonus = 85
     absorption = 110 if (
         (magical and talent in ("mage", "druid"))
@@ -672,7 +709,7 @@ def _hero_damage(player, damage, magical, *, opponent=None, versus_character=Fal
     ) else 100
     missing_hp_bonus = (
         100 + 50 * (player["max_hp"] - player["hp"]) // player["max_hp"]
-        if (race, kind) == ("human", "assassin") else 100
+        if has_synergy(player, "samurai") else 100
     )
     enemy_bonus = harpy_physical_bonus(player, magical, opponent=opponent, versus_character=versus_character)
     debt = samurai_debt(player)
@@ -687,14 +724,34 @@ def _hero_damage(player, damage, magical, *, opponent=None, versus_character=Fal
     result = max(1, scale(damage, race_bonus, class_bonus, absorption, missing_hp_bonus, 100 + enemy_bonus, debt_bonus, kitsune_bonus))
     return result + (10 if is_samurai(player) and player["hp"] == 1 else 0)
 
+def mercenary_blocks_attack(player, opponent):
+    return (has_synergy(player, "mercenary") and opponent is not None
+            and profile_keys(opponent)[1] == "assassin")
+
+
+def berserker_bonus(player):
+    if not has_synergy(player, "berserker"):
+        return 0
+    return max(0, player["max_hp"] - player["hp"]) // 3
+
+
+def critical_damage(player, damage, gap, report):
+    if damage > 0 and gap >= 3 and (bonus := berserker_bonus(player)):
+        report["berserker_rage"] = bonus
+        return damage + bonus
+    return damage
+
+
 def on_opponent_damage(ctx, player, target):
     action = target.get("hero_action")
     if action:
         target["damage"] = attack_power(action, -target["gap"], target["opponent_roll"])
+    if action or target["damage"] > 0:
         target["damage"] = kitsune_attack_power(player, action, target["damage"], ctx["turn"]["number"], target["report"])
     if target["damage"] > 0:
         magical = bool(action and action.cost) or is_elemental(player)
         target["damage"] = _hero_damage(player, target["damage"], magical, versus_character=True)
+        target["damage"] = critical_damage(player, target["damage"], -target["gap"], target["report"])
         target["own_attack_power"] = target["damage"]
         if bonus := harpy_physical_bonus(player, magical, versus_character=True):
             target["report"]["harpy_damage_bonus"] = bonus
@@ -708,6 +765,15 @@ def mitigate_damage(ctx, player, target, damage):
         return 0
 
     turn = ctx["turn"]["number"]
+    gap = target.get("gap", 0)
+    if target.get("main_comparison") and gap >= 3 and (bonus := berserker_bonus(player)):
+        damage += bonus
+        target["report"]["berserker_blind_rage"] = bonus
+    if (target.get("intuition") and target.get("physical_hit")
+            and target.get("natural_roll", 0) >= 3 and gap > 0):
+        reduced = scale(damage, 55 if gap >= 3 else 67)
+        target["report"]["mercenary_intuition_absorbed"] = damage - reduced
+        damage = reduced
     if target.get("elemental_defense") and abs(target.get("gap", 0)) == 1:
         damage = scale(damage, 90)
         target["report"]["elemental_defense_reduction"] = True
@@ -716,21 +782,21 @@ def mitigate_damage(ctx, player, target, damage):
         if turn >= player.get("assassin_dodge_ready", 0):
             player["assassin_dodge_ready"] = turn + 2
             if randrange(100) < 20:
-                target["result"] = "ассасин полностью уклонился"
+                target["result"] = game_text("assassin_dodge", skill=escape(option_name("Названия способностей", "assassin_ninjutsu")))
                 return 0
         if randrange(100) < 25:
             damage = scale(damage, 55)
-            target["report"]["mitigation"] = "Ассасин снизил урон на 45%."
+            target["report"]["mitigation"] = game_text("assassin_mitigation", skill=escape(option_name("Названия способностей", "assassin_ninjutsu")))
 
     if player.get("absorbed", {}).get("talent") == "kunoichi" and randrange(100) < 10:
         damage = scale(damage, 50)
-        target["report"]["mitigation"] = "Поглощённая кунаичи снизила урон вдвое."
+        target["report"]["mitigation"] = game_text("absorbed_kunoichi_mitigation", hero=escape(option_name("Синергии", "beastfolk_assassin")))
 
     return damage
 
 def player_snapshot(player, completed_turn):
     remaining = max(0, player.get("retribution_until", 0) - completed_turn)
-    active = player["hp"] > 0 and profile_keys(player) == ("elf", "warrior") and remaining > 0
+    active = player["hp"] > 0 and has_synergy(player, "paladin") and remaining > 0
     return {
         "samurai_debt": samurai_debt(player) if is_samurai(player) else None,
         "samurai_steel": is_samurai(player) and player["hp"] == 1,
@@ -748,7 +814,7 @@ def player_snapshot(player, completed_turn):
         "kitsune_yang": bool(player.get("kitsune_yang")) if is_kitsune(player) else False,
         "kitsune_yin_penalty": is_kitsune(player) and player["hp"] > 0 and player.get("kitsune_yin_penalty_turn", 0) > completed_turn,
         "neko_redirect_remaining": max(0, player.get("neko_redirect_ready", 0) - completed_turn - 1)
-        if player["hp"] > 0 and profile_keys(player) == ("beastfolk", "cleric") else 0,
+        if player["hp"] > 0 and has_synergy(player, "neko") else 0,
     }
 
 def receive_damage(ctx, player, target, damage, *, record_hit=True, attacker=None):
@@ -765,14 +831,14 @@ def receive_damage(ctx, player, target, damage, *, record_hit=True, attacker=Non
     paladin = next((ally for ally in allies
                     if ally["id"] != player["id"] and ally["hp"] > 0
                     and (eligible is None or ally["id"] in eligible)
-                    and profile_keys(ally) == ("elf", "warrior")), None)
+                    and has_synergy(ally, "paladin")), None)
     recipient = paladin if paladin is not None else player
     if paladin is not None:
         damage = scale(damage, 90)
     # Ня~<3: только фактическая цель, если её не прикрыл Паладин.
     # Переносим один раз, без цепочки перенаправлений.
     redirected = False
-    if paladin is None and profile_keys(player) == ("beastfolk", "cleric"):
+    if paladin is None and has_synergy(player, "neko"):
         candidates = [ally for ally in allies if ally["id"] != player["id"] and ally["hp"] > 0
                       and (eligible is None or ally["id"] in eligible)]
         if candidates and turn >= player.get("neko_redirect_ready", 0) and randrange(100) < 50:
@@ -780,7 +846,9 @@ def receive_damage(ctx, player, target, damage, *, record_hit=True, attacker=Non
             player["neko_redirect_ready"] = turn + 4  # три следующих хода недоступен
             redirected = True
             target["report"]["neko_redirected_to"] = player_label(recipient)
-            target["result"] = "Ня~&lt;3: урон перенаправлен"
+            target["result"] = game_text('neko_redirect_result', skill=escape(option_name("Названия способностей", "neko_redirect")))
+    if attacker is not None and mercenary_blocks_attack(attacker, recipient):
+        return 0
     # Мягкая шёрстка относится к тому, кто действительно получает удар.
     damage = neko_incoming_damage(recipient, damage)
     if life_tree_remaining(recipient, turn - 1):
@@ -789,7 +857,8 @@ def receive_damage(ctx, player, target, damage, *, record_hit=True, attacker=Non
         report["life_tree_absorbed"] = report.get("life_tree_absorbed", 0) + damage - reduced
         damage = reduced
     if is_kitsune(recipient) and (recipient.get("kitsune_yin") or recipient.get("kitsune_guard_turn") == turn):
-        reduced = scale(damage, 50)
+        # Абсолютный баланс сохраняет собственную защиту 50%; обычная Инь — 20%.
+        reduced = scale(damage, 50 if recipient.get("kitsune_guard_turn") == turn else 80)
         report = ctx.setdefault("kitsune_reports", {}).setdefault(recipient["id"], {})
         report["kitsune_absorbed"] = report.get("kitsune_absorbed", 0) + damage - reduced
         damage = reduced
@@ -807,10 +876,10 @@ def receive_damage(ctx, player, target, damage, *, record_hit=True, attacker=Non
     if guarded:
         damage = max(0, recipient["hp"] - 1)
         if paladin is None and not redirected:
-            target["result"] = "Лиония спасла от смертельного удара"
+            target["result"] = game_text('lionia_saved', skill=escape(option_name("Названия способностей", "lionia")))
     # Скрытый клинок: учитываем добивающий прямой удар после защиты,
     # но до ограничения оставшимися HP. Спасение Лионией исключает смерть.
-    if damage >= recipient["hp"] and profile_keys(recipient) == ("beastfolk", "assassin"):
+    if damage >= recipient["hp"] and has_synergy(recipient, "kunoichi"):
         ctx.setdefault("hidden_blades", []).append((recipient, scale(damage, 50)))
     actual = max(0, min(recipient["hp"], damage))
     lose_hp(recipient, actual, enemy_damage=True)
@@ -823,13 +892,13 @@ def receive_damage(ctx, player, target, damage, *, record_hit=True, attacker=Non
         if mana_loss:
             target["report"]["neko_redirect_mana"] = mana_loss
         notes = ctx.setdefault("neko_received", {}).setdefault(recipient["id"], [])
-        notes.append(f'Ня~&lt;3 от {player_label(player)}: −{actual} HP' + (f", −{mana_loss} маны" if mana_loss else ""))
+        notes.append(game_text('neko_redirect_received', skill=escape(option_name("Названия способностей", "neko_redirect")), source=player_label(player), hp=actual) + (game_text('mana_loss_suffix', mana=mana_loss) if mana_loss else ""))
         return 0
     if paladin is None:
         return actual
 
     target["report"]["paladin_protected_by"] = player_label(paladin)
-    target["result"] = "урон принял Праведный щит"
+    target["result"] = game_text('paladin_shield_result', skill=escape(option_name("Названия способностей", "paladin_shield")))
     absorbed = ctx.setdefault("paladin_absorptions", {}).setdefault(
         paladin["id"], {"damage": 0, "guarded": False}
     )
@@ -864,7 +933,7 @@ def life_tree_target(player, recipient, number):
 
 
 def life_tree_available(game, player, number):
-    return (profile_keys(player) == ("elf", "mage") and player["hp"] > 0
+    return (has_synergy(player, "druid") and player["hp"] > 0
             and player["mana"] >= LIFE_TREE_COST and number >= player.get("life_tree_ready", 0)
             and bool(skill_title("druid_life_tree"))
             and any(life_tree_target(player, p, number) for p in game["players"]))
@@ -887,7 +956,7 @@ SHADOW_CLONE_COST = 10
 
 
 def shadow_clone_available(player, number):
-    return (profile_keys(player) == ("beastfolk", "assassin") and player["hp"] > 0
+    return (has_synergy(player, "kunoichi") and player["hp"] > 0
             and player["mana"] >= SHADOW_CLONE_COST and not player.get("shadow_clone")
             and number >= player.get("shadow_clone_ready", 0)
             and bool(skill_title("kunoichi_shadow_clone")))
@@ -905,7 +974,7 @@ def summon_shadow_clone(player, number, roll, report):
 
 def absorb_shadow_clone(ctx, recipient, damage, attacker):
     # Только прямой удар по реальной цели после перенаправления.
-    if damage <= 0 or profile_keys(recipient) != ("beastfolk", "assassin") or not recipient.get("shadow_clone"):
+    if damage <= 0 or not has_synergy(recipient, "kunoichi") or not recipient.get("shadow_clone"):
         return damage
     percent = recipient.pop("shadow_clone")
     number = ctx["turn"]["number"]
@@ -1059,11 +1128,11 @@ def hp_lines(game, title):
     completed = game.get("turn_number", 1) - 1
     lines = []
     if remaining := bleeding_remaining(game, completed):
-        lines.append(f"{escape(effect_title('bleeding'))}: {remaining} ход.")
+        lines.append(game_text('effect_remaining', effect=escape(effect_title("bleeding")), turns=remaining))
     if remaining := geo_remaining(game, completed):
-        lines.append(f"{escape(effect_title('geo'))}: {remaining} ход.")
+        lines.append(game_text('effect_remaining', effect=escape(effect_title("geo")), turns=remaining))
     if remaining := poison_remaining(game, completed):
-        lines.append(f"{escape(effect_title('poison'))}: {remaining} ход.")
+        lines.append(game_text('effect_remaining', effect=escape(effect_title("poison")), turns=remaining))
     lines.extend(shadow_lines(shadow_snapshot(game, completed)))
     return lines
 
@@ -1153,23 +1222,23 @@ def shadow_lines(data):
     name = escape(effect_title("shadow_magic"))
     lines = []
     if data.get("shadow_applied"):
-        lines.append(f'Наложено: {name} ({data["shadow_applied"]}/3)')
+        lines.append(game_text('shadow_applied', effect=name, level=data["shadow_applied"]))
     if data.get("shadow_mana_loss"):
-        lines.append(f'{name}: −{data["shadow_mana_loss"]} маны')
+        lines.append(game_text('effect_mana_loss', effect=name, mana=data["shadow_mana_loss"]))
     if data.get("shadow_remaining") and data.get("shadow_level"):
-        lines.append(f'{name}: {data["shadow_level"]}/3 | {data["shadow_remaining"]} ход.')
+        lines.append(game_text('shadow_status', effect=name, level=data["shadow_level"], turns=data["shadow_remaining"]))
     return lines
 
 
 # ===== ГРАЦИЯ КОШКИ =====
 def neko_incoming_damage(player, damage):
-    return scale(damage, 125) if profile_keys(player) == ("beastfolk", "cleric") else damage
+    return scale(damage, 125) if has_synergy(player, "neko") else damage
 
 def neko_counter(player, actual_damage, report):
     """Ответный урон только от реально потерянных HP при проигрыше.
     Один бросок вероятности: 1% святая, 25% обычная, 74% ничего.
     """
-    if actual_damage <= 0 or profile_keys(player) != ("beastfolk", "cleric"):
+    if actual_damage <= 0 or not has_synergy(player, "neko"):
         return 0
     chance = randrange(100)
     if chance >= 26:
@@ -1183,7 +1252,7 @@ def on_damage(ctx, target):
 
 # ===== КИЦУНЕ: ИНЬ, ЯН И ЦЗЭН =====
 def is_kitsune(player):
-    return profile_keys(player) == ("beastfolk", "warrior")
+    return has_synergy(player, "kitsune")
 
 
 def kitsune_failed_attack(player, action, report, number):
@@ -1198,7 +1267,7 @@ def kitsune_failed_attack(player, action, report, number):
             player["kitsune_yin_penalty_turn"] = number + 1
             report["kitsune_yin_penalty_applied"] = True
         if yang:
-            loss = min(max(0, player["hp"] - 1), scale(player["max_hp"], 20))
+            loss = max(0, player["hp"] - 1)
             lose_hp(player, loss)
             report["kitsune_yang_cost"] = loss
         return
@@ -1209,33 +1278,35 @@ def kitsune_failed_attack(player, action, report, number):
 
 
 def kitsune_attack_power(player, action, damage, number, report):
-    if not is_kitsune(player) or not action or action.key == "basic" or action.support:
+    if not is_kitsune(player) or (action and action.support):
         return damage
-    yin, yang = bool(player.get("kitsune_yin")), bool(player.get("kitsune_yang"))
-    if action.key == "blade":
-        if not (yin or yang):
-            return 0
-        damage = 30 if yang else 5
-        if yin:
-            report["kitsune_zen_heal"] = restore_resource(player, "hp", player["max_hp"])
+    # Обычная атака не расходует метки, но подчиняется штрафу Хатё.
+    if action and action.key != "basic":
+        yin, yang = bool(player.get("kitsune_yin")), bool(player.get("kitsune_yang"))
+        if action.key == "blade":
+            if not (yin or yang):
+                return 0
+            damage = 30 if yang else 5
+            if yin:
+                report["kitsune_zen_heal"] = restore_resource(player, "hp", player["max_hp"])
+            else:
+                loss = max(0, player["hp"] - 1)
+                lose_hp(player, loss)
+                report["kitsune_zen_loss"] = loss
+            if yin and yang and randrange(100) < 50:
+                damage = scale(damage, 150)
+                player["kitsune_guard_turn"] = number
+                report["kitsune_zen_balance"] = True
         else:
-            loss = max(0, player["hp"] - 1)
-            lose_hp(player, loss)
-            report["kitsune_zen_loss"] = loss
-        if yin and yang and randrange(100) < 50:
-            damage = scale(damage, 150)
-            player["kitsune_guard_turn"] = number
-            report["kitsune_zen_balance"] = True
-    else:
-        damage = scale(damage, 50 if yin else 100, 150 if yang else 100)
-        if yang:
-            loss = min(max(0, player["hp"] - 1), scale(player["max_hp"], 20))
-            lose_hp(player, loss)
-            report["kitsune_yang_cost"] = loss
-    if yin or yang:
-        report["kitsune_marks_used"] = [key for key, present in (("yin", yin), ("yang", yang)) if present]
-        player.pop("kitsune_yin", None)
-        player.pop("kitsune_yang", None)
+            damage = scale(damage, 50 if yin else 100, 150 if yang else 100)
+            if yang:
+                loss = min(max(0, player["hp"] - 1), scale(player["max_hp"], 50))
+                lose_hp(player, loss)
+                report["kitsune_yang_cost"] = loss
+        if yin or yang:
+            report["kitsune_marks_used"] = [key for key, present in (("yin", yin), ("yang", yang)) if present]
+            player.pop("kitsune_yin", None)
+            player.pop("kitsune_yang", None)
     if player.get("kitsune_yin_penalty_turn") == number:
         damage = scale(damage, 50)
         report["kitsune_yin_penalty_used"] = True
@@ -1288,7 +1359,7 @@ def apply_class_support(action, recipient, gap, report, *, healer=None):
     percent = action.power[min(gap, 3) - 1]
     restored = restore_resource(recipient, resource, scale(recipient[f"max_{resource}"], percent), healer=healer)
     if restored:
-        report["cleric_heal"] = f'{player_label(recipient)}: +{restored} {"HP" if resource == "hp" else "маны"}'
+        report["cleric_heal"] = game_text('support_restore', target=player_label(recipient), amount=restored, unit=game_text("unit_hp" if resource == "hp" else "unit_mana"))
 
 
 def _late_heal(ctx, target, report):
@@ -1316,16 +1387,16 @@ def finish_turn(ctx, targets):
         _late_heal(ctx, target, report)
         if report.get("damage_to_arlechino"):
             other_hits = len(players_hit - {player["id"]})
-            bonus = (3 if (race, kind) == ("beastfolk", "assassin") else 0)
+            bonus = (3 if has_synergy(player, "kunoichi") else 0)
             bonus += int(talent in ("assassin", "kunoichi"))
             extra = min(game["hp"], bonus * other_hits)
             if extra:
                 lose_hp(game, extra)
                 report["damage_to_arlechino"] += extra
                 report["ally_bonus_damage"] = extra
-                report["result"] = f'нанесено {report["damage_to_arlechino"]} ед.урона'
+                report["result"] = game_text('damage_dealt', damage=report["damage_to_arlechino"])
 
-            if (race, kind) == ("elf", "warrior"):
+            if has_synergy(player, "paladin"):
                 level = player_snapshot(player, ctx["turn"]["number"] - 1)["retribution_level"]
                 amount = sum(
                     restore_resource(ally, "hp", 1 + level, healer=player)
@@ -1350,7 +1421,7 @@ def finish_turn(ctx, targets):
                                    main_power=target.get("own_attack_power"), versus_character=True)
         if power:
             # Удар из тени — собственный бонус Кунаичи, не внешнее усиление.
-            if report.get("damage_to_arlechino") and profile_keys(player) == ("beastfolk", "assassin"):
+            if report.get("damage_to_arlechino") and has_synergy(player, "kunoichi"):
                 power += 3 * len(players_hit - {player["id"]})
             report["second_knife_damage"] = min(game["hp"], power)
             lose_hp(game, report["second_knife_damage"])
@@ -1397,153 +1468,168 @@ def finish_turn(ctx, targets):
 
 def player_lines(data, title):
     lines = shadow_lines(data)
+    if value := data.get("mercenary_intuition_absorbed"):
+        lines.append(game_text("effect_absorbed", effect=escape(skill_title("mercenary_intuition")), damage=value))
+    if data.get("mercenary_bribable"):
+        lines.append(game_text("mercenary_bribable"))
+    if value := data.get("berserker_rage"):
+        lines.append(game_text("berserker_rage", skill=escape(skill_title("berserker_rage")), damage=value))
+    if value := data.get("berserker_blind_rage"):
+        lines.append(game_text("berserker_blind_rage", skill=escape(skill_title("berserker_blind_rage")), damage=value))
     if data.get("kitsune_yin"):
         lines.append(escape(effect_title("yin")))
     if data.get("kitsune_yang"):
         lines.append(escape(effect_title("yang")))
     if mark := data.get("kitsune_mark_gained"):
-        lines.append(f"Получена метка: {escape(effect_title(mark))}")
+        lines.append(game_text('kitsune_mark_gained', effect=escape(effect_title(mark))))
     if marks := data.get("kitsune_marks_used"):
-        lines.append("Израсходованы метки: " + ", ".join(escape(effect_title(mark)) for mark in marks))
+        lines.append(game_text('kitsune_marks_used', marks=", ".join(escape(effect_title(mark)) for mark in marks)))
     yin_name, yang_name = escape(effect_title("yin")), escape(effect_title("yang"))
-    zen_name = escape(skill_title("kitsune_blade") or "☯ Цзэн")
+    zen_name = escape(option_name("Названия способностей", "kitsune_blade"))
     if data.get("kitsune_zen_failed"):
-        lines.append(f"{zen_name}: {escape(effect_title('kitsune_discord'))}, метки утрачены")
+        lines.append(game_text('kitsune_zen_failed', skill=zen_name, effect=escape(effect_title("kitsune_discord"))))
     if data.get("kitsune_yin_penalty") or data.get("kitsune_yin_penalty_applied"):
-        lines.append(f"{yin_name}: урон навыков следующего хода ×0,5")
+        lines.append(game_text('kitsune_yin_penalty', effect=yin_name))
     if data.get("kitsune_yin_penalty_used"):
-        lines.append(f"{yin_name}: штраф к урону навыка ×0,5")
+        lines.append(game_text('kitsune_yin_penalty_used', effect=yin_name))
     if data.get("kitsune_zen_balance"):
-        lines.append(f"{zen_name}: абсолютный баланс — усиление урона и защита")
-    for key, label, unit in (("kitsune_mana", f"{yin_name}: +", " маны"),
-                             ("kitsune_absorbed", f"{yin_name}: поглощено ", " ед. урона"),
-                             ("kitsune_yang_cost", f"{yang_name}: −", " HP"),
-                             ("kitsune_zen_heal", f"{zen_name}: +", " HP"),
-                             ("kitsune_zen_loss", f"{zen_name}: −", " HP"),
-                             ("kitsune_blood_loss", "Духовная кровь: −", " маны")):
-        if value := data.get(key):
-            lines.append(f"{label}{value}{unit}")
-    tree_name = escape(skill_title("druid_life_tree") or "☘️ Жизнь безответна")
+        lines.append(game_text('kitsune_zen_balance', skill=zen_name))
+    if value := data.get("kitsune_mana"):
+        lines.append(game_text('effect_mana_gain', effect=yin_name, mana=value))
+    if value := data.get("kitsune_absorbed"):
+        lines.append(game_text('effect_absorbed', effect=yin_name, damage=value))
+    if value := data.get("kitsune_yang_cost"):
+        lines.append(game_text('effect_hp_loss', effect=yang_name, hp=value))
+    if value := data.get("kitsune_zen_heal"):
+        lines.append(game_text('effect_hp_gain', effect=zen_name, hp=value))
+    if value := data.get("kitsune_zen_loss"):
+        lines.append(game_text('effect_hp_loss', effect=zen_name, hp=value))
+    if value := data.get("kitsune_blood_loss"):
+        lines.append(game_text('effect_mana_loss', effect=escape(option_name("Названия способностей", "kitsune_blood")), mana=value))
+    tree_name = escape(option_name("Названия способностей", "druid_life_tree"))
     if data.get("life_tree_applied"):
-        lines.append(f'{tree_name}: защищён {data["life_tree_applied"]}')
+        lines.append(game_text('life_tree_applied', skill=tree_name, target=data["life_tree_applied"]))
     if data.get("life_tree_failed"):
-        lines.append(f'{tree_name}: применение недоступно')
+        lines.append(game_text('life_tree_failed', skill=tree_name))
     if data.get("life_tree_absorbed"):
-        lines.append(f'{tree_name}: поглощено {data["life_tree_absorbed"]} ед. урона')
+        lines.append(game_text('effect_absorbed', effect=tree_name, damage=data["life_tree_absorbed"]))
     if data.get("life_tree_remaining"):
-        lines.append(f'{tree_name}: {data["life_tree_remaining"]} ход.')
-    clone_name = escape(skill_title("kunoichi_shadow_clone") or "🐈‍⬛ Теневой двойник")
+        lines.append(game_text('effect_remaining', effect=tree_name, turns=data["life_tree_remaining"]))
+    clone_name = escape(option_name("Названия способностей", "kunoichi_shadow_clone"))
     if data.get("shadow_clone_summoned"):
-        lines.append(f'{clone_name}: создан ({data["shadow_clone_summoned"]}% поглощения)')
+        lines.append(game_text('shadow_clone_summoned', skill=clone_name, percent=data["shadow_clone_summoned"]))
     if "shadow_clone_absorbed" in data:
-        lines.append(f'{clone_name}: поглощено {data["shadow_clone_absorbed"]} ед. урона' +
-                     (" — смертельный удар предотвращён" if data.get("shadow_clone_saved") else ""))
+        lines.append(game_text('effect_absorbed', effect=clone_name, damage=data["shadow_clone_absorbed"]) +
+                     (" " + game_text('shadow_clone_saved') if data.get("shadow_clone_saved") else ""))
     if "shadow_clone_counter_damage" in data:
-        lines.append(f'{clone_name}: ответный удар — {data["shadow_clone_counter_damage"]} ед. урона' +
-                     (f', −{data["shadow_clone_counter_mana"]} маны' if data.get("shadow_clone_counter_mana") else ""))
+        lines.append(game_text('shadow_clone_counter', skill=clone_name, damage=data["shadow_clone_counter_damage"]) +
+                     (game_text('mana_loss_suffix', mana=data["shadow_clone_counter_mana"]) if data.get("shadow_clone_counter_mana") else ""))
     if data.get("shadow_clone"):
-        lines.append(f'{clone_name}: активен ({data["shadow_clone"]}% поглощения)')
+        lines.append(game_text('shadow_clone_active', skill=clone_name, percent=data["shadow_clone"]))
     if "second_knife_damage" in data:
-        name = escape(skill_title("second_knife") or "Второй нож")
-        marker = escape(effect_title("shadow_magic").split()[0])
-        name = name if name.startswith(marker) else f"{marker} {name}"
-        lines.append(f'{name}: {data["second_knife_damage"]} ед. урона' +
-                     (f', −{data["second_knife_mana"]} маны' if data.get("second_knife_mana") else ""))
-    for key, label in (
-        ("absorbed_mana", "Поглощение, мана: +"),
-        ("racial_heal", "Регенерация слайма: +"),
-        ("ally_bonus_damage", "🐈‍⬛ Удар из тени: +"),
-        ("paladin_heal", f"{escape(effect_title('retribution'))}: +"),
-        ("oom_damage", "Истощение: −"),
-        ("fairy_curse_damage", f"{escape(effect_title('fairy_curse'))}: −"),
-    ):
-        if amount := data.get(key):
-            lines.append(f"{label}{amount}")
+        name = escape(option_name("Названия способностей", "second_knife"))
+        parts = effect_title("shadow_magic").split()
+        marker = escape(parts[0]) if parts and not parts[0][0].isalnum() else ""
+        name = f"{marker} {name}" if marker and not name.startswith(marker) else name
+        lines.append(game_text('skill_damage', skill=name, damage=data["second_knife_damage"]) +
+                     (game_text('mana_loss_suffix', mana=data["second_knife_mana"]) if data.get("second_knife_mana") else ""))
+    if amount := data.get("absorbed_mana"):
+        lines.append(game_text('absorbed_mana', amount=amount))
+    if amount := data.get("racial_heal"):
+        lines.append(game_text('racial_heal', skill=escape(option_name("Названия способностей", "slime_regeneration")), amount=amount))
+    if amount := data.get("ally_bonus_damage"):
+        lines.append(game_text('ally_bonus_damage', skill=escape(option_name("Названия способностей", "kunoichi_ally_bonus")), amount=amount))
+    if amount := data.get("paladin_heal"):
+        lines.append(game_text('effect_gain', effect=escape(effect_title("retribution")), amount=amount))
+    if amount := data.get("oom_damage"):
+        lines.append(game_text('oom_damage', skill=escape(option_name("Названия способностей", "slime_exhaustion")), amount=amount))
+    if amount := data.get("fairy_curse_damage"):
+        lines.append(game_text('effect_loss', effect=escape(effect_title("fairy_curse")), amount=amount))
     if data.get("elemental_defense"):
-        lines.append("💠 Защита: накопление маны")
+        lines.append(game_text('elemental_defense'))
     if data.get("elemental_defense_reduction"):
-        lines.append("💠 Защита: −10% входящего урона")
+        lines.append(game_text('elemental_defense_reduction'))
     if amount := data.get("elemental_defense_mana"):
-        lines.append(f"💠 Кристаллизация: +{amount} маны")
+        lines.append(game_text('effect_mana_gain', effect=escape(effect_title("crystallization")), mana=amount))
     if amount := data.get("elemental_mana_damage"):
-        lines.append(f"💠 Хрупкий: −{amount} маны")
+        lines.append(game_text('effect_mana_loss', effect=escape(option_name("Названия способностей", "elemental_fragile")), mana=amount))
     if amount := data.get("geo_mana"):
-        lines.append(f"{escape(effect_title('geo'))}: +{amount} маны")
+        lines.append(game_text('effect_mana_gain', effect=escape(effect_title("geo")), mana=amount))
     crystal_title = escape(effect_title("crystallization"))
     if data.get("crystal_reset"):
-        lines.append(f"{crystal_title}: седьмая метка — сброс накоплений")
+        lines.append(game_text('crystal_reset', effect=crystal_title))
     if data.get("crystal_gained"):
-        lines.append(f"{crystal_title}: получена метка Гео")
+        lines.append(game_text('crystal_gained', effect=crystal_title, geo=escape(effect_title("geo"))))
     if marks := data.get("crystal_marks"):
-        lines.append(f"{crystal_title}: {marks}/6 | +{2 * marks} маны/ход | −{10 * marks}% урона")
+        lines.append(game_text('crystal_status', effect=crystal_title, level=marks, mana=2 * marks, percent=10 * marks))
     if amount := data.get("crystal_mana"):
-        lines.append(f"{crystal_title}: +{amount} маны")
+        lines.append(game_text('effect_mana_gain', effect=crystal_title, mana=amount))
     if amount := data.get("crystal_absorbed"):
-        lines.append(f"{crystal_title}: поглощено {amount} ед. урона")
+        lines.append(game_text('effect_absorbed', effect=crystal_title, damage=amount))
     if data.get("geo_applied"):
-        lines.append(f"Наложено: {escape(effect_title('geo'))} на 3 хода")
+        lines.append(game_text('effect_applied', effect=escape(effect_title("geo")), turns=3))
     if remaining := data.get("geo_remaining"):
-        lines.append(f"{escape(effect_title('geo'))}: {remaining} ход.")
+        lines.append(game_text('effect_remaining', effect=escape(effect_title("geo")), turns=remaining))
     if recipient := data.get("swamp_boost_applied"):
-        lines.append(f"🐦‍⬛ {escape(skill_title('swamp_mage_heal'))}: {recipient} — следующий успешный удар ×1,5")
+        lines.append(game_text('swamp_boost_applied', skill=escape(option_name("Названия способностей", "swamp_mage_heal")), target=recipient))
     if recipient := data.get("swamp_boost_already"):
-        lines.append(f"🐦‍⬛ {escape(skill_title('swamp_mage_heal'))}: {recipient} уже усилен")
+        lines.append(game_text('swamp_boost_already', skill=escape(option_name("Названия способностей", "swamp_mage_heal")), target=recipient))
     if data.get("swamp_boost_used"):
-        lines.append(f"🐦‍⬛ {escape(skill_title('swamp_mage_heal'))}: урон ×1,5")
+        lines.append(game_text('swamp_boost_used', skill=escape(option_name("Названия способностей", "swamp_mage_heal"))))
     if data.get("swamp_boost"):
-        lines.append(f"🐦‍⬛ {escape(skill_title('swamp_mage_heal'))}: следующий успешный удар ×1,5")
+        lines.append(game_text('swamp_boost_active', skill=escape(option_name("Названия способностей", "swamp_mage_heal"))))
     if data.get("poison_applied"):
-        lines.append(f"Наложено: {escape(effect_title('poison'))} на 3 хода")
+        lines.append(game_text('effect_applied', effect=escape(effect_title("poison")), turns=3))
     if data.get("poison_hp_loss") or data.get("poison_mana_loss"):
-        lines.append(f'{escape(effect_title("poison"))}: −{data.get("poison_hp_loss", 0)} HP, −{data.get("poison_mana_loss", 0)} маны')
+        lines.append(game_text('effect_resource_loss', effect=escape(effect_title("poison")), hp=data.get("poison_hp_loss", 0), mana=data.get("poison_mana_loss", 0)))
     if remaining := data.get("poison_remaining"):
-        lines.append(f"{escape(effect_title('poison'))}: {remaining} ход.")
+        lines.append(game_text('effect_remaining', effect=escape(effect_title("poison")), turns=remaining))
     if data.get("paladin_protected_by"):
-        lines.append(f'🛡️ Праведный щит: защитил {data["paladin_protected_by"]}')
+        lines.append(game_text('paladin_protected_by', skill=escape(option_name("Названия способностей", "paladin_shield")), target=data["paladin_protected_by"]))
     if "paladin_absorbed" in data:
-        lines.append(f'🛡️ Праведный щит: принято −{data["paladin_absorbed"]} HP')
+        lines.append(game_text('paladin_absorbed', skill=escape(option_name("Названия способностей", "paladin_shield")), hp=data["paladin_absorbed"]))
     if data.get("paladin_guarded"):
-        lines.append("🦋 Лиония спасла Паладина от смертельного удара")
+        lines.append(game_text('paladin_guarded', skill=escape(option_name("Названия способностей", "lionia")), target=escape(option_name("Синергии", "elf_warrior"))))
     if data.get("neko_redirected_to"):
-        lines.append(f'Ня~&lt;3: {data["neko_redirected_to"]} принял −{data.get("neko_redirect_damage", 0)} HP' + (f', −{data["neko_redirect_mana"]} маны' if data.get("neko_redirect_mana") else ""))
+        lines.append(game_text('neko_redirected_to', skill=escape(option_name("Названия способностей", "neko_redirect")), target=data["neko_redirected_to"], hp=data.get("neko_redirect_damage", 0)) + (game_text('mana_loss_suffix', mana=data["neko_redirect_mana"]) if data.get("neko_redirect_mana") else ""))
     lines.extend(data.get("neko_received", []))
     if remaining := data.get("neko_redirect_remaining"):
-        lines.append(f'Ня~&lt;3: откат {remaining} ход.')
+        lines.append(game_text('skill_cooldown', skill=escape(option_name("Названия способностей", "neko_redirect")), turns=remaining))
     if data.get("neko_counter_damage"):
-        magic = escape(effect_title("holy")) if data.get("neko_counter_holy") else "обычный урон"
-        lines.append(f'🐱 Грация кошки: {data["neko_counter_damage"]} ед. ({magic})')
+        magic = escape(effect_title("holy")) if data.get("neko_counter_holy") else game_text('ordinary_damage')
+        lines.append(game_text('neko_counter', skill=escape(option_name("Названия способностей", "neko_counter")), damage=data["neko_counter_damage"], magic=magic))
     if power := data.get("hidden_blade_power"):
         hp = data.get("hidden_blade_damage", 0)
         mana = data.get("hidden_blade_mana", 0)
-        name = escape(skill_title("hidden_blade") or "Скрытый клинок")
-        lines.append(f"{name}: {hp} ед. урона" + (f", −{mana} маны" if mana else "")
-                     + (f" (сила удара: {power})" if hp + mana != power else ""))
+        name = escape(option_name("Названия способностей", "hidden_blade"))
+        lines.append(game_text('skill_damage', skill=name, damage=hp) + (game_text('mana_loss_suffix', mana=mana) if mana else "")
+                     + (" " + game_text('attack_power_suffix', power=power) if hp + mana != power else ""))
     for hit in data.get("hidden_blade_received", []):
-        name = escape(skill_title("hidden_blade") or "Скрытый клинок")
-        lines.append(f'{name} от {hit["source"]}: −{hit["hp"]} HP' + (f', −{hit["mana"]} маны' if hit["mana"] else ""))
+        name = escape(option_name("Названия способностей", "hidden_blade"))
+        lines.append(game_text('skill_received', skill=name, source=hit["source"], hp=hit["hp"]) + (game_text('mana_loss_suffix', mana=hit["mana"]) if hit["mana"] else ""))
     if bonus := data.get("harpy_mana_bonus"):
-        lines.append(f'🐦 Мой враг: +{bonus}% к максимальной мане')
+        lines.append(game_text('harpy_mana_bonus', skill=escape(option_name("Названия способностей", "harpy_enemy")), percent=bonus))
     if bonus := data.get("harpy_damage_bonus"):
-        lines.append(f'🐦 Мой враг: +{bonus}% к физическому урону')
+        lines.append(game_text('harpy_damage_bonus', skill=escape(option_name("Названия способностей", "harpy_enemy")), percent=bonus))
     if level := data.get("retribution_level"):
-        lines.append(f'{escape(effect_title("retribution"))}: {level}/5 | осталось ходов: {data["retribution_remaining"]}')
+        lines.append(game_text('retribution_status', effect=escape(effect_title("retribution")), level=level, turns=data["retribution_remaining"]))
     lines.extend(data[key] for key in ("cleric_heal", "mitigation") if data.get(key))
     if data.get("fairy_curse_hit"):
-        lines.append(f"{escape(effect_title('fairy_curse'))}: урон усилен.")
+        lines.append(game_text('fairy_curse_hit', effect=escape(effect_title("fairy_curse"))))
     if data.get("samurai_bleed_applied"):
-        lines.append(f"Наложено: {escape(effect_title('bleeding'))} на 4 хода")
+        lines.append(game_text('effect_applied', effect=escape(effect_title("bleeding")), turns=4))
     if data.get("samurai_debt") is not None:
         lines.append(life_debt_line(data["samurai_debt"], SAMURAI_DEBT_MAX))
         if data["samurai_debt"]:
-            lines.append(f"{escape(effect_title('life_debt'))}: +{4 * data['samurai_debt']} к базовому урону")
+            lines.append(game_text('samurai_debt_bonus', effect=escape(effect_title("life_debt")), damage=4 * data["samurai_debt"]))
     if change := data.get("samurai_debt_change"):
-        lines.append(f"{escape(effect_title('life_debt'))}: {change:+d} ур.")
+        lines.append(game_text('samurai_debt_change', effect=escape(effect_title("life_debt")), change=change))
     if loss := data.get("samurai_debt_damage"):
-        lines.append(f"{escape(effect_title('life_debt'))}: −{loss} HP")
+        lines.append(game_text('effect_hp_loss', effect=escape(effect_title("life_debt")), hp=loss))
     if data.get("samurai_steel") or data.get("samurai_steel_used"):
-        lines.append("🗡️ Тело — сталь клинка: +1 к кубику, +10 урона")
+        lines.append(game_text('samurai_steel', skill=escape(option_name("Названия способностей", "samurai_steel"))))
     if gain := data.get("samurai_character_debt_gain"):
-        lines.append(f"{escape(effect_title('life_debt'))} персонажа: +{gain} ур.")
+        lines.append(game_text('samurai_character_debt_gain', effect=escape(effect_title("life_debt")), level=gain))
     return lines
 
 def report_lines(item, title, position):
@@ -1551,38 +1637,38 @@ def report_lines(item, title, position):
     if position == "after":
         lines.extend(shadow_lines(item))
         if item.get("samurai_bleed_damage"):
-            lines.append(f'{escape(effect_title("bleeding"))}: −{item["samurai_bleed_damage"]} HP')
+            lines.append(game_text('effect_hp_loss', effect=escape(effect_title("bleeding")), hp=item["samurai_bleed_damage"]))
         if remaining := item.get("bleeding_remaining"):
-            lines.append(f"{escape(effect_title('bleeding'))}: {remaining} ход.")
+            lines.append(game_text('effect_remaining', effect=escape(effect_title("bleeding")), turns=remaining))
         if remaining := item.get("geo_remaining"):
-            lines.append(f"{escape(effect_title('geo'))}: {remaining} ход.")
+            lines.append(game_text('effect_remaining', effect=escape(effect_title("geo")), turns=remaining))
         if item.get("poison_hp_loss") or item.get("poison_mana_loss"):
-            lines.append(f'{escape(effect_title("poison"))}: −{item.get("poison_hp_loss", 0)} HP, −{item.get("poison_mana_loss", 0)} маны')
+            lines.append(game_text('effect_resource_loss', effect=escape(effect_title("poison")), hp=item.get("poison_hp_loss", 0), mana=item.get("poison_mana_loss", 0)))
         if remaining := item.get("poison_remaining"):
-            lines.append(f"{escape(effect_title('poison'))}: {remaining} ход.")
+            lines.append(game_text('effect_remaining', effect=escape(effect_title("poison")), turns=remaining))
     return lines
 
 # ==================== СОЦИАЛЬНЫЕ ПРОВЕРКИ ====================
 def social_dogmas(player):
-    return profile_keys(player) in (("elf", "mage"), ("elf", "warrior"))
+    return has_synergy(player, "druid", "paladin")
 
 
 def social_immune(player):
     return bool(player.get("social_immune")) if player.get("character") else (is_samurai(player) or is_kitsune(player))
 
 
-# Активные социальные навыки: ключ, общая группа перезарядки, описание.
+# Активные социальные навыки: ключ и общая группа перезарядки.
 SOCIAL_ACTIONS = {
-    "social_own_wave": ("social_own_wave", "На своей волне", "+1 к своему кубику"),
-    "social_bubble": ("social_bubble", "Буль-буль!", "+1 к своему кубику"),
-    "social_magic": ("social_magic", "Магическое воздействие", "−1 к кубику соперника"),
-    "social_elegance": ("social_elegance", "Элегантность", "+1 к своему кубику"),
-    "social_direct_short": ("social_directness", "Прямолинейность — краткий ответ", "+1 к своему кубику"),
-    "social_direct_long": ("social_directness", "Прямолинейность — длинный ответ соперника", "−1 к кубику соперника"),
-    "social_milyauta": ("social_milyauta", "Миляута", "−1 к кубику соперника"),
-    "social_god_word": ("social_god_word", "Слово Господа", "+1 к своему кубику"),
-    "social_business": ("social_business", "К делу", "+1 к своему кубику"),
-    "social_kitsune_gaze": ("social_kitsune_gaze", "Взгляд красноречивее слов", "+1 к своему кубику"),
+    "social_own_wave": "social_own_wave",
+    "social_bubble": "social_bubble",
+    "social_magic": "social_magic",
+    "social_elegance": "social_elegance",
+    "social_direct_short": "social_directness",
+    "social_direct_long": "social_directness",
+    "social_milyauta": "social_milyauta",
+    "social_god_word": "social_god_word",
+    "social_business": "social_business",
+    "social_kitsune_gaze": "social_kitsune_gaze",
 }
 
 
@@ -1632,16 +1718,16 @@ def social_choices(player, number):
             "harpy": ("social_direct_short", "social_direct_long")}.get(race, ())
     if social_dogmas(player):
         keys = ("social_god_word",)
-    elif (race, kind) == ("beastfolk", "cleric"):
+    elif has_synergy(player, "neko"):
         keys += ("social_milyauta",)
-    elif (race, kind) == ("harpy", "cleric"):
+    elif has_synergy(player, "swamp_mage"):
         keys += ("social_business",)
     if is_kitsune(player):
         keys += ("social_kitsune_gaze",)
     cooldowns = player.get("social_cooldowns", {})
-    return [dict(key=k, mode=k, kind="social", title=skill_title(k) or SOCIAL_ACTIONS[k][1],
-                 description=SOCIAL_ACTIONS[k][2], keywords=SOCIAL_KEYWORDS[k]) for k in keys
-            if number >= cooldowns.get(SOCIAL_ACTIONS[k][0], 0)]
+    return [dict(key=k, mode=k, kind="social", title=skill_title(k),
+                 description=game_text(k + "_description", social=True), keywords=SOCIAL_KEYWORDS[k]) for k in keys
+            if skill_title(k) and number >= cooldowns.get(SOCIAL_ACTIONS[k], 0)]
 
 
 def select_social_skill(player, number, key, message_id, action=""):
@@ -1649,7 +1735,7 @@ def select_social_skill(player, number, key, message_id, action=""):
     if not choice:
         return False
     player["social_selected"] = {"round": number, "key": key, "message_id": message_id, "action": action}
-    player.setdefault("social_cooldowns", {})[SOCIAL_ACTIONS[key][0]] = number + 2
+    player.setdefault("social_cooldowns", {})[SOCIAL_ACTIONS[key]] = number + 2
     return True
 
 
@@ -1674,15 +1760,15 @@ def social_compare(a, b, raw_a, raw_b, number=1):
     races = [None if p.get("character") else profile_keys(p)[0] for p in players]
     def add(index, value, name):
         totals[index] += value
-        notes[index].append(f"{name}: {value:+d}")
+        notes[index].append(game_text('roll_modifier', social=True, skill=name, value=value))
     # Сначала старые расовые бонусы; два эльфа сравнивают одинаковую исходную ступень.
     for i in range(2):
         if races[i] != "elf" and social_roll(players[i], raw[i], raw[1-i]) != raw[i]:
-            add(i, 1, {"human":"Находчивость", "slime":"Буль-Бульк?", "beastfolk":"Я рискну!"}[races[i]])
+            add(i, 1, option_name("Названия способностей", {"human": "social_resourceful", "slime": "social_slime_passive", "beastfolk": "social_beastfolk_passive"}[races[i]]))
     before_elf = totals[:]
     for i in range(2):
         if races[i] == "elf" and social_roll(players[i], raw[i], before_elf[1-i]) != raw[i]:
-            add(i, 1, "Последнее слово")
+            add(i, 1, option_name("Названия способностей", "social_elf_passive"))
     for i,p in enumerate(players):
         j = 1-i
         if p.get("character"):
@@ -1691,10 +1777,10 @@ def social_compare(a, b, raw_a, raw_b, number=1):
         selected = social_selected(p, number).get("key")
         immune = social_immune(players[j])
         if race == "human" and races[j] not in (None, "human", "slime"):
-            add(i, -1, "Расизм")
+            add(i, -1, option_name("Названия способностей", "social_racism"))
         if selected not in SOCIAL_ACTIONS:
             continue
-        name = skill_title(selected) or SOCIAL_ACTIONS[selected][1]
+        name = option_name("Названия способностей", selected)
         if selected in ("social_own_wave", "social_bubble", "social_god_word", "social_business", "social_kitsune_gaze"):
             add(i, 1, name)
         elif selected == "social_magic" and not immune and races[j] not in ("elf", "slime"):
