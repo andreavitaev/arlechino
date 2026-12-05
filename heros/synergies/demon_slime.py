@@ -10,7 +10,7 @@ EMOJI = "🩵"
 # Укажи здесь Telegram user_id второго разрешённого игрока. None — только владелец.
 ALLOWED_USER_ID = 1980056841
 LEGACY_DEFAULT = False
-FIXED_MANA = 60
+FIXED_MANA = 80
 REPLACES_MANTRA = True
 STATE_KEYS = ("demon_analysis", "demon_knowledge", "demon_absorption", "demon_raphael", "demon_beelzebub", "demon_suspended", "demon_cleanse_turn", "demon_overflow_turn", "demon_grief_turn", "demon_known_dead")
 
