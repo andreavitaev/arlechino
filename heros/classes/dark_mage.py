@@ -9,7 +9,7 @@ ACTIONS = (
     h.ATTACK,
     h.Action("spark", (2, 4, 6), 6, damage_type="magical", element="dark_magic", catalog_key="dark_spark"),
     h.Action("wave", (4, 6, 9), 10, damage_type="magical", element="dark_magic", catalog_key="dark_wave"),
-    h.Action("storm", (5, 9, 13), 16, damage_type="magical", element="dark_magic", catalog_key="dark_storm"),
+    h.Action("storm", (5, 9, 13), 14, damage_type="magical", element="dark_magic", catalog_key="dark_storm"),
 )
 DARK_MAX = 3
 DARK_DURATION = 3
