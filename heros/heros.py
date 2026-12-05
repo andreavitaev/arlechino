@@ -2043,8 +2043,8 @@ def _card_modules(data, category):
                 continue
         return tuple(modules)
 
-
 def player_lines(data, title):
+    data = {**data, "_ability_title": title}
     sections = [(0, lambda: shadow_lines(data)),
                 (190, lambda: [data[key] for key in ("cleric_heal", "mitigation") if data.get(key)])]
     for category in MODULE_CATEGORIES:
