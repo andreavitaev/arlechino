@@ -12,21 +12,18 @@ ALLOWED_USER_ID = 1980056841
 LEGACY_DEFAULT = False
 FIXED_MANA = 80
 REPLACES_MANTRA = True
-STATE_KEYS = ("demon_analysis", "demon_knowledge", "demon_absorption", "demon_raphael", "demon_beelzebub", "demon_suspended", "demon_cleanse_turn", "demon_overflow_turn", "demon_grief_turn", "demon_known_dead")
-
+RAMIRIS_COOLDOWN = 3
+STATE_KEYS = ("demon_analysis", "demon_knowledge", "demon_absorption", "demon_raphael", "demon_beelzebub", "demon_suspended", "demon_cleanse_turn", "demon_overflow_turn", "demon_grief_turn", "demon_known_dead", "demon_ramiris_ready")
 
 def available(user_id, *, selected=None):
     return user_id is not None and (user_id == h.OWNER_ID or user_id == ALLOWED_USER_ID)
-
 
 def active(player, key):
     return bool(player.get("demon_" + key) and not player.get("demon_suspended")
                 and not (key == "raphael" and player.get("demon_grief_turn")))
 
-
 def wisdom(player, number=0):
     return not number or player.get("demon_grief_turn") != number
-
 
 def analysis_limit(player):
     return 5 if active(player, "raphael") else 3
@@ -68,7 +65,7 @@ def actions(player, actions):
     return (
         actions[0],
         replace(actions[1], cost=8, catalog_key="demon_predator"),
-        replace(actions[2], media_key="demon_wave"),
+        replace(actions[2], cost=6, media_key="demon_wave"),
         replace(actions[3], cost=18, catalog_key="demon_gluttony"),
     )
 
@@ -116,7 +113,6 @@ def absorb_buff(player, opponent, number, report):
         h.lose_hp(player, loss)
         report["demon_light_loss"] = loss
 
-
 def combat_hit(player, opponent, action, gap, report, number):
     if action.key not in ("spark", "storm"):
         return
@@ -125,9 +121,19 @@ def combat_hit(player, opponent, action, gap, report, number):
     if action.key == "storm" or gap >= 3 or active(player, "beelzebub"):
         absorb_buff(player, opponent, number, report)
 
-# ==================== ЭВОЛЮЦИЯ И СЛАБОСТИ ====================
+# ==================== ОСОБЫЕ ДЕЙСТВИЯ И СЛАБОСТИ ====================
 def special_choices(game, player, number, duel=False):
     result = []
+
+    if not duel and number >= player.get("demon_ramiris_ready", 0):
+        if title := h.skill_title("demon_ramiris"):
+            result.append(dict(
+                mode="demon_ramiris",
+                label=title,
+                roll=True,
+                kind="defense"
+            ))
+
     for mode, progress in (("raphael", "knowledge"), ("beelzebub", "absorption")):
         key = "demon_evolve_" + mode
         if player.get("demon_" + mode) or player.get("demon_" + progress, 0) < 5 or not h.skill_title(key):
@@ -136,8 +142,13 @@ def special_choices(game, player, number, duel=False):
         result.append(dict(mode=key, key=key, title=title, kind="support") if duel else dict(mode=key, label=title, roll=True, kind="defense"))
     return result
 
-
 def special_action(player, game, choice, roll, report, number):
+    if choice.get("mode") == "demon_ramiris":
+        if "hp" in game and "mana" in game and number >= player.get("demon_ramiris_ready", 0):
+            player["demon_ramiris_ready"] = number + RAMIRIS_COOLDOWN
+            report["demon_ramiris_used"] = True
+        return True
+
     for mode, progress in (("raphael", "knowledge"), ("beelzebub", "absorption")):
         if choice.get("mode") != "demon_evolve_" + mode:
             continue
@@ -149,6 +160,22 @@ def special_action(player, game, choice, roll, report, number):
         return True
     return False
 
+def on_player_end(ctx, player, target):
+    report = target["report"]
+
+    if not report.pop("demon_ramiris_used", False):
+        return
+
+    if target.get("skip_comparison") or target.get("gap", 0) >= 0:
+        report["demon_ramiris_failed"] = True
+        return
+
+    missing = max(0, player["max_mana"] - player["mana"])
+
+    report["demon_ramiris_mana"] = h.restore_resource(
+        player, "mana", h.scale(missing, 50)
+    )
+    target["result"] = "успех"
 
 def combat_end(player, game, number, report):
     if player["hp"] <= 0:
@@ -248,6 +275,12 @@ def card_lines_0(data):
     for key, label in (("demon_distorted", "Искажение магических потоков: анализ нарушен."), ("demon_cleanse", "🧠 Рафаил: снято ослабление."), ("demon_suspension", "Ненасытность: эволюции отключены."), ("demon_resumed", "Эволюции восстановлены.")):
         if data.get(key):
             lines.append(label)
+
+    if "demon_ramiris_mana" in data:
+        lines.append(f'🌼 Дух Рамирис: +{data["demon_ramiris_mana"]} маны')
+    elif data.get("demon_ramiris_failed"):
+        lines.append("🌼 Дух Рамирис: неудача.")
+
     if data.get("demon_evolved"):
         lines.append(f'Эволюция: {data["demon_evolved"]}')
     if data.get("demon_absorbed_effect"):
@@ -260,4 +293,4 @@ def card_lines_0(data):
 EFFECT = {"actions": 0, "modify_actions": 0, "adapt_damage": 0, "received_hit": 0,
           "combat_roll": 0, "dark_parameters": 0, "outgoing_damage": 0, "combat_hit": 10,
           "special_choices": 0, "special_action": 0, "combat_end": 0,
-          "snapshot": 0, "card_lines_0": 85, "social_context": 10}
+          "snapshot": 0, "card_lines_0": 85, "social_context": 10, "on_player_end": 0,}

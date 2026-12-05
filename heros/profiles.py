@@ -273,10 +273,11 @@ def _action_counts(class_key, player=None):
         support.append(f"усиления — {boosts}")
     return f"{counts} ({', '.join(support)})" if support else counts
 
-def _choice_description(key):
+def _choice_description(key, *, race=False):
     details = [
         heros.fields(*path).get(key, "")
-        for path in EFFECT_SECTIONS.values()
+        for section, path in EFFECT_SECTIONS.items()
+        if race or section != "social"
     ]
     return "\n".join(filter(None, details)) or "Базовый вариант."
 
@@ -420,7 +421,9 @@ def _show_choices(profile, page, user_id=None):
             details = _action_counts(key, {"class_key": key, "id": user_id, "race_key": "", "synergy_key": ""})
 
         description_key = module.CATALOG_KEY
-        description = _expandable_description(f"{details}\n{_choice_description(description_key)}")
+        description = _expandable_description(
+            f"{details}\n{_choice_description(description_key, race=race_page)}"
+        )
         lines.append(f"<b>{escape(label)}</b>\n{description}")
         mark = "✓ " if key == selected else ""
         button_label = f"{mark}{name}"

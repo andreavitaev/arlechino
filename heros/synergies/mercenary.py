@@ -7,7 +7,7 @@ CATEGORY = "synergies"
 CATALOG_KEY = 'mercenary'
 RACE = 'beastfolk'
 CLASS = 'warrior'
-EMOJI = '🔖'
+EMOJI = '🪚'
 
 # ==================== ПАРАМЕТРЫ ====================
 MERCENARY_INTUITION = h.Action("basic", (0, 0, 0))
@@ -45,7 +45,7 @@ def card_lines_0(data):
         lines.append(h.game_text("mercenary_bribable", templates=TEXTS))
     if "mercenary_beast" in data:
         n = data["mercenary_beast"]
-        lines.append(f'🐺 Кровожадность: {h.stack_bar(n, 3)} {n}/3')
+        lines.append(f'🩸 Кровожадность: {h.stack_bar(n, 3)} {n}/3')
     if data.get("mercenary_parried"):
         lines.append("🔆 Парирование: атака прервана.")
     if data.get("mercenary_rally"):

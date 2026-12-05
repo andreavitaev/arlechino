@@ -150,6 +150,7 @@ HERO_THUMBNAILS = {
     "demon_gluttony": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/demon_gluttony.png",
     "demon_evolve_raphael": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/demon_evolve_raphael.png",
     "demon_evolve_beelzebub": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/demon_evolve_beelzebub.png",  
+    "demon_ramiris": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/demon_ramiris.png",
 }
 
 # ===== ВЫБОР МИНИАТЮРЫ ГЕРОЯ =====
