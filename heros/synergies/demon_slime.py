@@ -8,7 +8,7 @@ RACE = "slime"
 CLASS = "dark_mage"
 EMOJI = "🩵"
 # Укажи здесь Telegram user_id второго разрешённого игрока. None — только владелец.
-ALLOWED_USER_ID = None
+ALLOWED_USER_ID = "1980056841"
 LEGACY_DEFAULT = False
 FIXED_MANA = 60
 REPLACES_MANTRA = True
