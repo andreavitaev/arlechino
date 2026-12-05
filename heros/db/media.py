@@ -11,8 +11,26 @@ HERO_THUMBNAILS = {
     "social_god_word": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/social_god_word.png",
     "social_business": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/social_business.png",
     "social_kitsune_gaze": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/social_kitsune_gaze.png",
+    "social_merc_deal": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/social_merc_deal.png",
+    "social_merc_instinct": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/social_merc_instinct.png",
+    "social_merc_threat": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/social_merc_threat.png",
+    "social_merc_trust": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/social_merc_threat.png",
+    "social_merc_lie": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/social_merc_lie.png",
+    "social_berserker_threat": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/social_berserker_threat.png",
+    "social_berserker_trust": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/social_berserker_trust.png",
+    "social_dark_threat": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/social_dark_threat.png",
+    "social_dark_whisper": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/social_dark_whisper.png",
+    "social_dark_knowledge": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/social_dark_knowledge.png",
+    "social_dark_trust": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/social_dark_trust.png",
+    "social_demon_peace": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/social_demon_peace.png",
+    "social_demon_dominance": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/social_demon_dominance.png",
+    "social_demon_diplomacy": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/social_demon_diplomacy.png",
+    "social_demon_prejudice": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/social_demon_prejudice.png",
     # Общие показатели боя
     "hp": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/hp.png",
+    # Восстановление рассудка
+    "help_sanity": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/help_sanity.png",
+    "light_in_darkness": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/light_in_darkness.png",
     # Без класса
     "none_push": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/none_push.png",
     "none_spark": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/none_spark.png",
@@ -110,6 +128,28 @@ HERO_THUMBNAILS = {
     "slimelette_assassin_cut": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/slimelette_warrior_slash.png",
     "slimelette_assassin_shade": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/slimelette_warrior_slash.png",
     "slimelette_assassin_veil": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/slimelette_warrior_break.png",
+    # Тёмный маг
+    "dark_spark": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/dark_spark.png",
+    "dark_wave": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/dark_wave.png",
+    "dark_storm": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/dark_storm.png",
+    "dark_mantra": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/dark_mantra.png",
+    # Наёмник
+    "mercenary_intuition": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/mercenary_intuition.png",
+    "mercenary_slash": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/mercenary_slash.png",
+    "mercenary_parry": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/mercenary_parry.png",
+    "mercenary_visceral": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/mercenary_visceral.png",
+    # Берсерк
+    "berserker_slash": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/berserker_slash.png",
+    "berserker_slayer": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/berserker_slayer.png",
+    "berserker_blade": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/berserker_blade.png",
+    "berserker_equip": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/berserker_equip.png",
+    "berserker_remove": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/berserker_remove.png",
+    # Демоническая слизь
+    "demon_predator": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/demon_predator.png",
+    "demon_wave": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/demon_wave.png",
+    "demon_gluttony": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/demon_gluttony.png",
+    "demon_evolve_raphael": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/demon_evolve_raphael.png",
+    "demon_evolve_beelzebub": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/demon_evolve_beelzebub.png",  
 }
 
 # ===== ВЫБОР МИНИАТЮРЫ ГЕРОЯ =====

@@ -130,21 +130,26 @@ def get_profile(user_id):
     if row is None:
         return Profile()
     race, kind, selected = row
-    identity = {"id": user_id, "race_key": race, "class_key": kind, "synergy_key": selected}
-    race, kind = heros.profile_keys(identity)
-    synergy = heros.selected_synergy(identity)
-    return Profile(race, kind, synergy.thumbnail_key if synergy else "")
+    kind = heros.DEFAULT_CLASS if kind is None else kind
+    # Сохранённая идентичность нужна и при позднем входе в битву со старым набором модулей.
+    if selected is None:
+        synergy = heros.candidate_synergy(race, kind, user_id)
+        selected = synergy.thumbnail_key if synergy and getattr(synergy, "LEGACY_DEFAULT", False) else ""
+    return Profile(race, kind, selected or "")
 
 
 def _save_choice(user_id, page, key):
-    with closing(sqlite3.connect(DB_PATH, timeout=15)) as db, db:
+    # Тот же порядок блокировок, что у загрузчика: сначала модули, затем SQLite.
+    with heros._module_lock, closing(sqlite3.connect(DB_PATH, timeout=15)) as db, db:
+        if ((page == "rasa" and heros.race_module({"race_key": key, "id": user_id}) is None)
+                or (page == "class" and heros.class_module({"class_key": key, "id": user_id}) is None)):
+            return None, None
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT race_key, class_key FROM opponent_profiles WHERE user_id=?", (user_id,)).fetchone()
         race, kind = row or (heros.DEFAULT_RACE, heros.DEFAULT_CLASS)
-        race, kind = heros.profile_keys({"race_key": race, "class_key": kind})
         race = key if page == "rasa" else race
         kind = key if page == "class" else kind
-        synergy = heros.candidate_synergy(race, kind, user_id)
+        synergy = heros.candidate_synergy(race, kind, user_id) if (heros.race_module({"race_key": race, "id": user_id}) and heros.class_module({"class_key": kind, "id": user_id})) else None
         if synergy and not heros.fields("Синергии").get(heros.synergy_catalog_key(race, kind, synergy)):
             synergy = None
         pending = "pending:" + synergy.thumbnail_key if synergy else ""
@@ -158,13 +163,13 @@ def _save_choice(user_id, page, key):
 
 
 def _save_path(user_id, race, kind, key, accept):
-    synergy = heros.candidate_synergy(race, kind, user_id)
-    if (not synergy or key != synergy.thumbnail_key
-            or not heros.option_enabled("Расы", heros.RACES, race)
-            or not heros.option_enabled("Классы", heros.CLASSES, kind)
-            or (accept and not heros.fields("Синергии").get(heros.synergy_catalog_key(race, kind, synergy)))):
-        return False
-    with closing(sqlite3.connect(DB_PATH, timeout=15)) as db, db:
+    with heros._module_lock, closing(sqlite3.connect(DB_PATH, timeout=15)) as db, db:
+        synergy = heros.candidate_synergy(race, kind, user_id, selected=key)
+        if (not synergy or key != synergy.thumbnail_key
+                or heros.race_module({"race_key": race, "id": user_id}) is None
+                or heros.class_module({"class_key": kind, "id": user_id}) is None
+                or (accept and not heros.fields("Синергии").get(heros.synergy_catalog_key(race, kind, synergy)))):
+            return False
         cursor = db.execute("""UPDATE opponent_profiles SET synergy_key=?
             WHERE user_id=? AND race_key=? AND class_key=? AND synergy_key=?""",
             (key if accept else "", user_id, race, kind, "pending:" + key))
@@ -257,7 +262,7 @@ def display_name(user):
 
 def _action_counts(class_key, player=None):
     actions = heros.available_actions(class_key, player)
-    physical = sum(not action.cost for action in actions)
+    physical = sum(action.damage_type == "physical" for action in actions)
     magical = len(actions) - physical
     healing = sum(bool(action.healing) for action in actions)
     counts = f"Физические действия — {physical}\nМагические действия — {magical}"
@@ -286,8 +291,10 @@ def _button(label, page, key=None):
     return types.InlineKeyboardButton(label, callback_data=callback)
 
 def _show_profile(profile, user, active):
-    base_hp, base_mana = heros.limits(profile.race_key, profile.class_key, 1, synergy=profile.synergy_key)
     identity = active or profile.identity(user.id)
+    race, kind = heros.profile_keys(identity)
+    synergy = heros.selected_synergy(identity)
+    base_hp, base_mana = heros.limits(race, kind, 1, synergy=synergy.thumbnail_key if synergy else "", player=identity)
     hp = active.get("hp", base_hp) if active else base_hp
     mana = active.get("mana", base_mana) if active else base_mana
     name = heros.player_class_name(identity)
@@ -298,15 +305,15 @@ def _show_profile(profile, user, active):
         f"{heros.player_emoji(identity)} <b>Имя:</b> {escape(display_name(user))}\n"
         f"𝐇𝐏: {hp}\n"
         f"𝐌𝐚𝐧𝐚: {mana}\n\n"
-        f"<b>Раса:</b> {escape(heros.option_name('Расы', profile.race_key))}\n"
-        f"{class_line}{_action_counts(profile.class_key, identity)}"
+        f"<b>Раса:</b> {escape(heros.race_name(identity))}\n"
+        f"{class_line}<b>Сторона:</b> {escape(heros.FACTIONS.get(heros.faction(identity), '—'))}\n{_action_counts(kind, identity)}"
     )
     keyboard = types.InlineKeyboardMarkup()
     keyboard.row(_button("Способности", "abilities"), _button("Слабости", "weaknesses"))
     return text, keyboard
 
 
-def _show_effect_page(profile, page):
+def _show_effect_page(profile, page, active=None, user_id=None):
     keyboard = types.InlineKeyboardMarkup()
     if page == "abilities":
         keyboard.row(
@@ -320,37 +327,43 @@ def _show_effect_page(profile, page):
 
     title, empty_text = EFFECT_PAGES[page]
     details = heros.fields(*EFFECT_SECTIONS[page])
-    identity = profile.identity()
+    identity = active or profile.identity(user_id)
+    race, kind = heros.profile_keys(identity)
     synergy = heros.selected_synergy(identity)
-    sources = [
-        (heros.option_name("Расы", profile.race_key), profile.race_key),
-        (heros.option_name("Классы", profile.class_key), profile.class_key),
-    ]
-    if synergy:
-        sources.append(("Сочетание расы и класса", heros.synergy_catalog_key(profile.race_key, profile.class_key, synergy)))
-
+    sources = [(heros.race_name(identity), heros.race_module(identity)),
+               (heros.class_name(identity), heros.class_module(identity)),
+               ("Сочетание расы и класса", synergy)]
+    modules = [module for _, module in sources if module is not None]
+    filters = heros.hero_module_hooks(modules, "profile_description_visible")
     lines = [f"<b>{title}</b>"]
-    for label, key in sources:
-        if page == "social" and key == profile.race_key and heros.social_dogmas(identity):
+    for label, module in sources:
+        if module is None:
             continue
-        if page == "battle" and key == "cleric" and heros.is_swamp_mage(identity):
-            continue  # Исцеление заменено; описание молитвы в синергии.
-        if value := details.get(key):
-            description = _expandable_description(value) if page == "battle" else value
-            lines.append(f"<b>{escape(label)}</b>\n{description}")
+        # Старые закреплённые версии до этапа 5 сохраняют правила показа.
+        if synergy and "profile_description_visible" not in getattr(synergy, "EFFECT", {}):
+            if page == "social" and module.__hero_category__ == "races" and heros.social_dogmas(identity):
+                continue
+            if page == "battle" and module.KEY == "cleric" and heros.synergy_property(identity, "REPLACES_HEALING", False):
+                continue
+        if not all(hook(identity, module, page) for hook in filters):
+            continue
+        if value := details.get(module.CATALOG_KEY):
+            for hook in heros.hero_module_hooks([module], "profile_description"):
+                value = hook(identity, page, value)
+            if value:
+                description = _expandable_description(value) if page == "battle" else value
+                lines.append(f"<b>{escape(label)}</b>\n{description}")
 
     if page == "battle":
         actions = ["<b>Действия класса</b>"]
-        for action in heros.available_actions(profile.class_key, identity):
-            cost = " " + heros.game_text("cost_mana", mana=action.cost) if action.cost else " " + heros.game_text("cost_physical")
+        for action in heros.available_actions(kind, identity):
+            cost = " " + heros.game_text("cost_mana", mana=action.cost) if action.cost else " " + heros.game_text("cost_physical") if action.damage_type == "physical" else " · магическая атака"
             power = "/".join(map(str, action.power))
-            effect = heros.game_text("profile_boost") if action.boost else f"{power}%" if action.healing else power
+            effect = heros.game_text("profile_boost", multiplier=heros.boost_multiplier(action)) if action.boost else f"{power}%" if action.healing else power
             marker = heros.attack_marker(identity, action)
-            title = escape(heros.action_title(profile.class_key, action, identity))
-            if heros.has_synergy(identity, "mercenary") and action.key == "basic":
-                effect, cost = "33% / 45% защиты", ""
-            if heros.is_kitsune(identity) and action.key == "blade":
-                effect, cost = heros.game_text("profile_zen_power"), " " + heros.game_text("cost_all_mana")
+            title = escape(heros.action_title(kind, action, identity))
+            for hook in heros.hero_module_hooks(modules, "profile_action"):
+                effect, cost = hook(identity, action, effect, cost)
             actions.append(f"{marker}{title} — {effect}{cost}")
         if len(actions) > 1:
             lines.append("\n".join(actions))
@@ -392,29 +405,34 @@ def _show_choices(profile, page, user_id=None):
     buttons = []
 
     for key, choice in options.items():
+        identity = {"id": user_id, "race_key" if race_page else "class_key": key}
+        module = heros.player_module("races" if race_page else "classes", identity)
+        if module is None:
+            continue
         if not heros.option_enabled(section, options, key):
             continue
-        name = heros.option_name(section, key)
+        name = " ".join(heros.fields(section).get(module.CATALOG_KEY, "").split()) or key
         if race_page:
-            label = f"{choice.emoji} {name}"
-            details = f"Базовая мана — {choice.base_mana}"
+            label = f"{module.EMOJI} {name}"
+            details = f"Базовая мана — {module.BASE_MANA}"
         else:
             label = name
-            details = _action_counts(key)
+            details = _action_counts(key, {"class_key": key, "id": user_id, "race_key": "", "synergy_key": ""})
 
-        description = _expandable_description(f"{details}\n{_choice_description(key)}")
+        description_key = module.CATALOG_KEY
+        description = _expandable_description(f"{details}\n{_choice_description(description_key)}")
         lines.append(f"<b>{escape(label)}</b>\n{description}")
         mark = "✓ " if key == selected else ""
         button_label = f"{mark}{name}"
         if race_page:
-            button_label = f"{heros.category_emoji(key)} {button_label}"
+            button_label = f"{module.EMOJI} {button_label}"
 
         buttons.append(_button(button_label, page, key))
 
     if buttons:
         keyboard.add(*buttons)
     else:
-        lines.append("Доступные варианты появятся после заполнения descriptions.txt.")
+        lines.append("Нет доступных вариантов.")
     return "\n\n".join(lines), keyboard
 
 def _show_path(profile, synergy):
@@ -436,28 +454,29 @@ def register(bot, show_page, answer_callback, active_hero=None, *, refresh_resou
         profile = get_profile(chat_id)
         images = ()
         active = active_hero(user.id) if active_hero and page not in OPTIONS else None
-        if active:
-            synergy = heros.selected_synergy(active)
-            profile = Profile(*heros.profile_keys(active), synergy.thumbnail_key if synergy else "")
-        if page == "me":
-            text, keyboard = _show_profile(profile, user, active)
-        elif page in OPTIONS:
-            text, keyboard = _show_choices(profile, page, user.id)
-        elif page == "help":
-            text, keyboard, images = _show_support_menu(profile)
-        elif page.startswith("help_"):
-            key = page.removeprefix("help_")
-            card = support_card(key)
-            title = heros.skill_title(key)
-            if not card or not title:
+        with heros._module_lock:
+            if active:
+                synergy = heros.selected_synergy(active)
+                profile = Profile(*heros.profile_keys(active), synergy.thumbnail_key if synergy else "")
+            if page == "me":
+                text, keyboard = _show_profile(profile, user, active)
+            elif page in OPTIONS:
+                text, keyboard = _show_choices(profile, page, user.id)
+            elif page == "help":
                 text, keyboard, images = _show_support_menu(profile)
+            elif page.startswith("help_"):
+                key = page.removeprefix("help_")
+                card = support_card(key)
+                title = heros.skill_title(key)
+                if not card or not title:
+                    text, keyboard, images = _show_support_menu(profile)
+                else:
+                    text = f"<b>{escape(title)}</b>\n\n{card['text']}"
+                    images = card["images"]
+                    keyboard = types.InlineKeyboardMarkup()
+                    keyboard.add(_button("❰ К помощи в бою", "help"))
             else:
-                text = f"<b>{escape(title)}</b>\n\n{card['text']}"
-                images = card["images"]
-                keyboard = types.InlineKeyboardMarkup()
-                keyboard.add(_button("❰ К помощи в бою", "help"))
-        else:
-            text, keyboard = _show_effect_page(profile, page)
+                text, keyboard = _show_effect_page(profile, page, active, chat_id)
 
         show_page(chat_id, message_id, text, keyboard, images, current_media=current_media)
 
@@ -501,7 +520,7 @@ def register(bot, show_page, answer_callback, active_hero=None, *, refresh_resou
         opens_page = not choice and page in ("me", "abilities", "help", *OPTIONS, *EFFECT_PAGES, *help_pages)
         selects_option = page in OPTIONS and len(choice) == 1 and heros.option_enabled(
             *OPTIONS[page], choice[0],
-        )
+        ) and (page != "rasa" or heros.race_module({"race_key": choice[0], "id": call.from_user.id}) is not None) and (page != "class" or heros.class_module({"class_key": choice[0], "id": call.from_user.id}) is not None)
         selects_path = page == "path" and len(choice) == 4 and choice[-1] in ("yes", "no")
         if not (opens_page or selects_option or selects_path):
             answer_callback(call.id, "Этот вариант недоступен.")
@@ -518,6 +537,9 @@ def register(bot, show_page, answer_callback, active_hero=None, *, refresh_resou
             notice = "Выбор сохранён."
         elif selects_option:
             profile, synergy = _save_choice(message.chat.id, page, choice[0])
+            if profile is None:
+                answer_callback(call.id, "Этот вариант недоступен.", show_alert=True)
+                return
             if synergy:
                 path = _show_path(profile, synergy)
             notice = "Выбор сохранён."
@@ -527,13 +549,12 @@ def register(bot, show_page, answer_callback, active_hero=None, *, refresh_resou
 
         current_media = getattr(message, "content_type", "text") != "text"
         try:
-            if path:
-                show_page(message.chat.id, message.message_id, *path, current_media=current_media)
-            else:
-                render(call.from_user, page, message.message_id, current_media)
+            render(call.from_user, page, message.message_id, current_media)
         except ApiTelegramException as error:
             if (
                 error.error_code != 400
                 or "message is not modified" not in error.description.lower()
             ):
                 raise
+        if path:
+            show_page(message.chat.id, None, *path)

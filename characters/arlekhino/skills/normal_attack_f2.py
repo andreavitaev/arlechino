@@ -1,6 +1,6 @@
 # ==================== ДЕМОН ЯРОСТИ ====================
 from random import choice
-from heros.heros import mitigate_damage, receive_damage, sacrifice_light # type: ignore
+from heros.heros import mitigate_damage, receive_damage, sacrifice_light, synergy_call # type: ignore
 
 SKILL = {
     "phases": [2],
@@ -242,7 +242,8 @@ class ScarletBind:
     ROLL_VALUE = 1
 
     def active(self, player, turn_number):
-        return player["hp"] > 0 and player.get("scarlet_bind_turn") == turn_number
+        return (player["hp"] > 0 and player.get("scarlet_bind_turn") == turn_number
+                and not synergy_call(player, "turn_control_immune", player, default=False))
 
     def opponent_choices(self, game, player, load_buff):
         if not self.active(player, game["turn"]["number"]):

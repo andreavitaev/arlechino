@@ -1,4 +1,3 @@
-import io
 import os
 import ast
 import json
@@ -190,9 +189,9 @@ def _backup_notification(text, is_error):
 
 def owner_notice(text, is_error=False):
     """Передаёт уведомление на отправку в личный чат."""
-    text = str(text).replace(BOT_TOKEN, "[BOT_TOKEN]").strip()
+    text = str(text).replace(BOT_TOKEN, "[BOT_TOKEN]")
 
-    if not text:
+    if not text.strip():
         return
 
     try:
@@ -206,29 +205,27 @@ def _owner_sender(bot):
         is_error, text = _OWNER_QUEUE.get()
 
         try:
-            if is_error:
-                document = io.BytesIO(text.encode("utf-8"))
-                document.name = (
-                    "bot_error_"
-                    + datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-                    + ".txt"
-                )
+            # Лимит Telegram применяется к тексту после разбора HTML.
+            # Считаем UTF-16, чтобы эмодзи не приводили к превышению лимита.
+            remaining = text
+            while remaining:
+                end = min(len(remaining), 3800)
+                while len(remaining[:end].encode("utf-16-le")) // 2 > 3800:
+                    end = (end + 1900) // 2
 
-                bot.send_document(
+                # При длинном логе по возможности сохраняем целые строки.
+                if end < len(remaining):
+                    newline = remaining.rfind("\n", 0, end)
+                    if newline >= end // 2:
+                        end = newline + 1
+
+                chunk, remaining = remaining[:end], remaining[end:]
+                bot.send_message(
                     OWNER_ID,
-                    document,
-                    caption="Ошибка бота",
+                    f'<pre><code class="language-console">{escape(chunk)}</code></pre>',
+                    parse_mode="HTML",
                     disable_notification=True
                 )
-
-            else:
-                for start in range(0, len(text), 3800):
-                    bot.send_message(
-                        OWNER_ID,
-                        text[start:start + 3800],
-                        parse_mode=None,
-                        disable_notification=True
-                    )
 
         except Exception:
             _backup_notification(text, is_error)
@@ -422,7 +419,7 @@ PREMIUM_EMOJI_IDS = { # словарь premium-эмодзи
     "🔪": "5210808530013042004", # коса (обычная)
     "🪓": "5211027332826971093", # гильотина (усиленная)
     "♨️": "5213213303676905020", # дебаффы
-    "🌺": "5215564982955060162",
+    "🌺": "5215564982955060162", # цветок погибели
                 # прочее
     "🎖️": "5213189741486319545", # титулы
     "❤️": "5213249304092780512",
@@ -438,7 +435,8 @@ PREMIUM_EMOJI_IDS = { # словарь premium-эмодзи
     "💺": "5210855396696172602", # об арли
     # элементы стихий
     "🔥": "5210704308336636546", # огонь
-    "💫": "5217634689040299466", # святая магия
+    "💫": "5217634689040299466", # магия света
+    "🌑": "5235544900233113191", # магия тьмы
     "🪨": "5224455853020591211", # земля
     "🐈‍⬛": "5217812479211514997", # теневая магия
     # герои
@@ -453,7 +451,7 @@ PREMIUM_EMOJI_IDS = { # словарь premium-эмодзи
     "🥷": "5215692968685514784", # кунаичи
     "🐱": "5224229319265529067", # неко
     "🐦‍⬛": "5224210236725832770", # болотный маг
-    "🗡️": "5217532065091729385", # самурай
+    "🀄": "5217532065091729385", # самурай
     "🧭": "5219879947618790759", # путник    
     "🔵": "5215486664226418578", # слаймолетта
     "💠": "5224440489922571003", # элементаль
@@ -461,18 +459,20 @@ PREMIUM_EMOJI_IDS = { # словарь premium-эмодзи
     "🦊": "5226505196665876620", # Кицуне
     "🥊": "5231072396168963423", # берсерк
     "🪚": "5231281595436019556", # наёмник
-    #           эффекты
+    "🩵": "5233458439480454372", # демоническая слизь
+        #           эффекты
     "☘️": "5229017653749795676", # Древо жизни
     "⚪️": "5228887387391702297", # Инь
     "⚫️": "5226654691592549592", # Ян
     "☯": "5229164593170916476", # Цзэн
     "✨": "5217516796482989428", # огонёк
     "🪬": "5219726853509527248", # проклятье феи
-    "🩸": "5220215199881015741", # кровотечение
+    "🩸": "", # кровь
     "⚕️": "5224427123984345613", # воздаяние
     "🧃": "5224430220655765478", # зелье регенерации
     "🫟": "5224597123084888836", # отравление
     "⚱️": "5231107129569486078", # хрупкий
+    "🔆": "5235942932032301215", # уязвимость
     #           атаки
     "🌘": "5228887387391702297", # Восходящая луна
     "🌒": "5226654691592549592", # Нисходящая луна
@@ -1876,6 +1876,7 @@ def main():
         legacy_db = ROOT_DIR / "characters" / "arlekhino" / "data" / "db" / "arlechino.sqlite3"
         try:
             profiles.init_storage(legacy_db_path=legacy_db)
+            heros.init_hero_modules(notice=owner_notice)
         except (sqlite3.Error, OSError) as error:
             print(f"Ошибка подключения базы героев: {error}")
             profiles = None
@@ -2011,13 +2012,19 @@ def main():
     if duels:
         duels.resume_games()
 
-    bot.infinity_polling(
-        skip_pending=True,
-        allowed_updates=[
-            "message", "callback_query", "my_chat_member",
-            "inline_query", "chosen_inline_result", "channel_post",
-        ]
-    )
+    if heroes_enabled:
+        heros.start_hero_module_watcher()
+    try:
+        bot.infinity_polling(
+            skip_pending=True,
+            allowed_updates=[
+                "message", "callback_query", "my_chat_member",
+                "inline_query", "chosen_inline_result", "channel_post",
+            ]
+        )
+    finally:
+        if heroes_enabled:
+            heros.stop_hero_module_watcher()
 
 if __name__ == "__main__":
     main()

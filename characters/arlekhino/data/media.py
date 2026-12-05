@@ -65,18 +65,18 @@ FIGHT_TURN_MEDIA = {
 # ===== D12: ИСХОДНЫЕ ИЗОБРАЖЕНИЯ ДЛЯ СТИКЕРОВ =====
 # HTTPS-ссылка, ("photo", "file_id") или ("document", "file_id") для PNG с прозрачностью.
 D12_IMAGES = {
-    "d12_1": ("document", ""),
-    "d12_2": ("document", ""),
-    "d12_3": ("document", ""),
-    "d12_4": ("document", ""),
-    "d12_5": ("document", ""),
-    "d12_6": ("document", ""),
-    "d12_7": ("document", ""),
-    "d12_8": ("document", ""),
-    "d12_9": ("document", ""),
-    "d12_10": ("document", ""),
-    "d12_11": ("document", ""),
-    "d12_12": ("document", ""),
+    "d12_1": ("document", "BQACAgIAAxkBAAIDnGsUFkQ2YGR-Ktp0ne9hMSRTI5BGAAL-1AACZUWgSP-GlHV3A6F7PQQ"),
+    "d12_2": ("document", "BQACAgIAAxkBAAIDnWsUFkiIO4XkqlPQGHqi_zkZNPJYAAL_1AACZUWgSNphchLkppuqPQQ"),
+    "d12_3": ("document", "BQACAgIAAxkBAAIDnmsUFkuZtrYD2-W0peKww9z0UNRvAAPVAAJlRaBIcIs38pbqaSA9BA"),
+    "d12_4": ("document", "BQACAgIAAxkBAAIDn2sUFk-MTpccepixipJ82H8RLnPiAAIB1QACZUWgSHpRLkJ9jgUmPQQ"),
+    "d12_5": ("document", "BQACAgIAAxkBAAIDoGsUFlPVXqCqvzvUYlc_6ujrDYNRAAIC1QACZUWgSOsQ_ndCma7XPQQ"),
+    "d12_6": ("document", "BQACAgIAAxkBAAIDoWsUFlfTnRS2-OBLx_FOGrBVRa0IAAID1QACZUWgSLM5poX5aYetPQQ"),
+    "d12_7": ("document", "BQACAgIAAxkBAAIDomsUFllxMoFFVp5FBWiSk4xKz5kVAAIE1QACZUWgSBCHZBys4-06PQQ"),
+    "d12_8": ("document", "BQACAgIAAxkBAAIDo2sUFl33iyz4xZ2kAzwLQlpTB8MwAAIF1QACZUWgSBSgiAvWj8eGPQQ"),
+    "d12_9": ("document", "BQACAgIAAxkBAAIDpGsUFmBfTA7FXkjS9iBaImZQnAq0AAIG1QACZUWgSFRccZ1CV24LPQQ"),
+    "d12_10": ("document", "BQACAgIAAxkBAAIDpWsUFmJ1OWKWEqXi7X50fKZZBqQrAAIH1QACZUWgSI-Lc3tmfcw6PQQ"),
+    "d12_11": ("document", "BQACAgIAAxkBAAIDpmsUFmUwb1L55ymRsVoHIqvJzgMDAAIK1QACZUWgSK7XZ2UQMJihPQQ"),
+    "d12_12": ("document", "BQACAgIAAxkBAAIDp2sUFmdQGufY4DT3hx6EknNRXebCAAIL1QACZUWgSE6fDS42PNfhPQQ"),
 }
 # ===== МЕДИА ПЕРЕХОДА МЕЖДУ ФАЗАМИ =====
 PHASE_TRANSITION_MEDIA = {

@@ -246,7 +246,8 @@ def restore_game_session():
                         for uid, value in game[field].items()
                     }
 
-            if game["type"] == "fight":
+            ready = hero_combat.pin_game_modules(game, restoring=True)
+            if ready and game["type"] == "fight":
                 game.setdefault("caption_mode", False)
                 game.setdefault("media_ids", [])
                 game.setdefault("weapon_equipped", False)
@@ -269,6 +270,7 @@ def restore_game_session():
                         }
 
             GAME_SESSION = game
+            save_game_session()
 
             details = (
                 f'раунд {game["round_number"]}, '
@@ -312,6 +314,7 @@ def save_game_result(game, history, edit_message_id):
 
         if GAME_SESSION is game:
             GAME_SESSION = None
+        hero_combat.release_game_modules(game["id"])
 
     GAME_RESULTS_READY.set()
 
@@ -989,6 +992,9 @@ def record_game_departure(game, uid):
         "id": uid,
         "tag": player["tag"],
         "race_key": player.get("race_key"),
+        "_race_version": hero_combat.race_version(player),
+        "_class_version": hero_combat.class_version(player),
+        "_synergy_versions": hero_combat.synergy_versions(player),
         "class_key": player.get("class_key"),
         "synergy_key": player.get("synergy_key"),
         "evolved": bool(player.get("absorbed", {}).get("evolved")),
@@ -1015,6 +1021,9 @@ def attach_game_membership(game, item):
         if player:
             result["joined"] = player.pop("joined_late", False)
             result["race_key"] = player.get("race_key")
+            result["_race_version"] = hero_combat.race_version(player)
+            result["_class_version"] = hero_combat.class_version(player)
+            result["_synergy_versions"] = hero_combat.synergy_versions(player)
             result["class_key"] = player.get("class_key")
             result["synergy_key"] = player.get("synergy_key")
             result["evolved"] = bool(player.get("absorbed", {}).get("evolved"))
@@ -1634,23 +1643,29 @@ def command_check(message):
 
         if not available_social_skills(game):
             return
+        if not hero_combat.pin_game_modules(game):
+            return
 
-        media_urls = pick_check_media()
+        try:
+            media_urls = pick_check_media()
 
-        media_ids, sent, caption_mode = ui.send_media_bundle(
-            message.chat.id,
-            media_urls,
-            text=check_text(game),
-            keyboard=check_keyboard(game),
-            thread_id=thread_id
-        )
+            media_ids, sent, caption_mode = ui.send_media_bundle(
+                message.chat.id,
+                media_urls,
+                text=check_text(game),
+                keyboard=check_keyboard(game),
+                thread_id=thread_id
+            )
 
-        game["message_id"] = sent.message_id
-        game["media_ids"] = media_ids
-        game["caption_mode"] = caption_mode
+            game["message_id"] = sent.message_id
+            game["media_ids"] = media_ids
+            game["caption_mode"] = caption_mode
 
-        GAME_SESSION = game
-        save_game_session()
+            GAME_SESSION = game
+            save_game_session()
+        finally:
+            if GAME_SESSION is not game:
+                hero_combat.release_game_modules(game["id"])
 
 # ===== КНОПКИ СОЦИАЛЬНЫХ ПРОВЕРОК =====
 def callback_check(call):
@@ -1665,6 +1680,9 @@ def callback_check(call):
 
     with GAME_LOCK:
         game = GAME_SESSION
+        if game and not hero_combat.game_modules_ready(game):
+            bot.answer_callback_query(call.id, hero_combat.MODULE_PAUSED_TEXT, show_alert=True)
+            return
 
         if (
             game is None
@@ -1714,6 +1732,10 @@ def callback_check(call):
 
                 prior = game.get("departed_social", {}).pop(str(user_id), {})
                 player.update(prior)
+                player["_hero_game_id"] = game["id"]
+                player["_race_version"] = hero_combat.race_version(player)
+                player["_class_version"] = hero_combat.class_version(player)
+                player["_synergy_versions"] = hero_combat.synergy_versions(player)
                 players.append(player)
                 game["opponent_up"][user_id] = 0
 
@@ -1921,6 +1943,8 @@ def inline_skills(query):
 
     with GAME_LOCK:
         game = GAME_SESSION
+        if game and not hero_combat.game_modules_ready(game):
+            return []
         now = time.monotonic()
 
         for token, data in list(PENDING_INLINE.items()):
@@ -2047,18 +2071,19 @@ def inline_skills(query):
                         keyboard.add(types.InlineKeyboardButton(
                             "Подтвердить", callback_data=f"effect:apply:0:{token}",
                         ))
-                        description = (hero_combat.game_text(key + "_description")
-                                       if key in ("hero_action", "wandering_light", "lionia")
-                                       else getattr(effect, "DESCRIPTION", ""))
+                        description = getattr(effect, "DESCRIPTION", "")
                         if choice.get("reply_target"):
                             description = hero_combat.game_text("support_reply_description")
 
-                        thumbnail_key = skill_key
+                        thumbnail_key = choice.get("media_key") or skill_key
                         if (
                             synergy and key == "hero_action"
+                            and synergy.thumbnail_key not in (
+                                "mercenary", "berserker", "demon_slime"
+                            )
                             and choice.get("kind") in ("hero_attack", "healing")
                         ):
-                            suffix = skill_key if synergy is hero_combat.SLIMELETTE else choice["mode"]
+                            suffix = skill_key if getattr(synergy, "TRANSFORMATION", False) else choice["mode"]
                             thumbnail_key = f"{synergy.thumbnail_key}_{suffix}"
 
                         # Миниатюры героев и индивидуальных защит
@@ -2353,6 +2378,8 @@ def capture_skill_message(message):
 
     with GAME_LOCK:
         game = GAME_SESSION
+        if game and not hero_combat.game_modules_ready(game):
+            return
 
         if not game or game["type"] not in ("check", "fight"):
             return
@@ -2432,6 +2459,9 @@ def confirm_skill(call):
 
     with GAME_LOCK:
         game = GAME_SESSION
+        if game and not hero_combat.game_modules_ready(game):
+            bot.answer_callback_query(call.id, hero_combat.MODULE_PAUSED_TEXT, show_alert=True)
+            return
         pending = PENDING_INLINE.get(token)
 
         if not game or not pending:
@@ -2659,6 +2689,10 @@ def confirm_skill(call):
                     player,
                 )
                 choice["target_id"] = recipient["id"]
+                if choice.get("kind") == "healing" or key == "lionia":
+                    if not hero_combat.light_allowed(recipient) and (key == "lionia" or not hero_combat.support_allowed(player, recipient)):
+                        bot.answer_callback_query(call.id, "Магия света не может помочь носителю тьмы.", show_alert=True)
+                        return
 
             needs_roll = choice.get("roll", False)
             if needs_roll:
@@ -2709,7 +2743,6 @@ def confirm_skill(call):
                 "choice": choice,
                 "title": (
                     choice["label"] if needs_roll or key == "scarlet_bind"
-                    else hero_combat.game_text("wandering_light_action") if key == "wandering_light"
                     else getattr(effect, "ACTION_LABEL", title)
                 )
             }
@@ -3149,6 +3182,8 @@ def check_dice(message):
 
     with GAME_LOCK:
         game = GAME_SESSION
+        if game and not hero_combat.game_modules_ready(game):
+            return
 
         if (
             not game
@@ -3320,7 +3355,7 @@ def fight_roll_gap(phase, character, opponent):
 
     character_level = (character - 1) // 3 + 1
     # Усиленный бросок Самурая 6+1 образует пятую ступень.
-    opponent_level = (1, 1, 2, 2, 3, 4, 5)[opponent - 1]
+    opponent_level = (1, 1, 2, 2, 3, 4, 5)[max(1, min(7, opponent)) - 1]
 
     return character_level - opponent_level
 
@@ -3374,6 +3409,9 @@ def fight_try_phase_change(game, modules):
                 {
                     "tag": p["tag"],
                     "race_key": p.get("race_key"),
+                    "_race_version": hero_combat.race_version(p),
+                    "_class_version": hero_combat.class_version(p),
+                    "_synergy_versions": hero_combat.synergy_versions(p),
                     "class_key": p.get("class_key"),
                     "synergy_key": p.get("synergy_key"),
                     "evolved": bool(p.get("absorbed", {}).get("evolved")),
@@ -3865,7 +3903,7 @@ def fight_opponent_player(game, uid):
 def fight_opponent_choices(game, player, module, modules):
     choices = getattr(module, "opponent_choices", None)
 
-    if not player or not callable(choices):
+    if not player or not callable(choices) or not hero_combat.can_choose_action(player):
         return []
 
     actions = game["turn"].get("opponent_actions", {})
@@ -4328,6 +4366,16 @@ def finish_fight_turn(game):
         "report": {"life_gains": 0}
     }
 
+    # Автоматический выбор навыка при полной потере рассудка, до применения помощи.
+    for player in game["players"]:
+        if player["id"] not in turn["player_ids"] or player["hp"] <= 0:
+            continue
+        action = hero_combat.forced_action(player, game, turn["number"])
+        if action:
+            title = hero_combat.attack_marker(player, action) + hero_combat.action_title(hero_combat.profile_keys(player)[1], action, player)
+            turn.setdefault("opponent_actions", {})[player["id"]] = {
+                "kind": "hero_attack", "effect_id": "hero_action", "title": title,
+                "choice": {"mode": action.key, "skill_key": hero_combat.action_key(hero_combat.profile_keys(player)[1], action, player)}}
     run_fight_hooks(modules, "prepare_attack", ctx)
 
     players = []
@@ -4404,9 +4452,29 @@ def finish_fight_turn(game):
                 )
 
         target["gap"] = gap
+        target["attack_id"] = skill["id"]
+        target["life_debt_hit"] = bool(skill.get("block_regeneration_on_win") and "buff_4" in skill.get("buffs", ()))
+        target["physical_hit"] = skill["id"] in ("normal_attack_f1", "normal_attack_f2_scythes", "normal_attack_f2_threads")
+        hero_action = hero_combat.ATTACK if target.get("intuition") else target.get("hero_action")
+        parried = (not target.get("skip_comparison") and direct_attack and (not can_hit or can_hit(skill, player))
+                   and hero_combat.try_parry(player, game, hero_action, target["natural_roll"], target["physical_hit"], target["report"], turn["number"]))
+        if parried:
+            result = "атака парирована"
+            if hero_action.key == "break":
+                damage = min(game["hp"], 1)
+                hero_combat.lose_hp(game, damage)
+                target["report"]["damage_to_arlechino"] = damage
+                hero_combat.combat_hit(player, game, hero_action, max(1, -gap), target["report"], turn["number"], damage)
+                result += f", нанесено {damage} ед. урона"
+            target.update(result=result, skip_comparison=True, gap=0)
+            gap = 0
+        elif gap < 0 and not target.get("defense_only") and hero_combat.combat_value(player, "attack_missed", False):
+            result = "промах"
+            target.update(result=result, skip_comparison=True, gap=0)
+            gap = 0
 
         # Соперник выиграл сравнение
-        if gap < 0 and not target.get("defense_only"):
+        if gap < 0 and not target.get("defense_only") and not target.get("skip_comparison"):
             if not direct_attack:
                 ctx["initiative_lost"] = True
                 damage = -gap
@@ -4436,15 +4504,29 @@ def finish_fight_turn(game):
                 ctx, player, target
             )
 
-            damage = min(game["hp"], target["damage"])
-            hero_combat.lose_hp(game, damage)
+            recipient = hero_combat.combat_value(player, "redirect_attack", game, game)
+            if recipient is not game:
+                action = target.get("hero_action") or hero_combat.ATTACK
+                hit = {"report": {}, "physical_hit": not hero_combat.is_magical_attack(player, action),
+                       "attack_id": hero_combat.attack_id(player, action), "attack_element": hero_combat.attack_element(player, action),
+                       "light_penetration": hero_combat.attack_penetration(player, action, -gap)}
+                redirected = hero_combat.mitigate_damage(ctx, recipient, hit, target["damage"])
+                actual = hero_combat.receive_damage(ctx, recipient, hit, redirected, attacker=player)
+                ctx.setdefault("hero_extra_reports", {}).setdefault(recipient["id"], {}).update(hit["report"])
+                target["report"]["note"] = f'🌑 Зверь Тьмы: атакован союзник {hero_combat.player_label(recipient)}.'
+                target["result"] = f"атакован союзник (−{actual} HP)"
+                damage = 0
+            else:
+                damage = min(game["hp"], target["damage"])
+                hero_combat.lose_hp(game, damage)
             target["report"]["damage_to_arlechino"] = damage
             if damage:
                 action = target.get("hero_action")
+                hero_combat.combat_hit(player, game, action, -gap, target["report"], turn["number"], damage)
                 if hero_combat.is_shadow_attack(player, action):
                     hero_combat.shadow_apply(game, turn["number"], target["report"])
                 hero_combat.swamp_attack_result(player, game, turn["number"], target["report"],
-                    magical=bool(action and action.cost and not action.support), dealt=True)
+                    magical=hero_combat.is_magical_attack(player, action), dealt=True)
                 hero_combat.elemental_geo(player, game, turn["number"], target["report"], dealt=True, blocked=target.get("blocked", False))
 
             result = f"нанесено {damage} ед.урона"
@@ -4496,6 +4578,7 @@ def finish_fight_turn(game):
                 result = "инициатива проиграна"
 
         if not target.get("skip_comparison"):
+            hero_combat.combat_event(player, "comparison_result", -gap)
             hero_combat.crystal_gain(player, target["report"], lost=gap > 0, defending=target.get("elemental_defense", False))
         if gap >= 0 and not target.get("skip_comparison"):
             hero_combat.kitsune_failed_attack(player, target.get("hero_action"), target["report"], turn["number"])
@@ -4521,7 +4604,7 @@ def finish_fight_turn(game):
             "action_title": (
                 target["hero_action_title"] if target.get("hero_action_title") else
                 "💠 Защита" if target.get("elemental_defense") else
-                (hero_combat.attack_marker(player, hero_combat.ELEMENTAL_ATTACK) + hero_combat.skill_title("basic")) if target.get("elemental_basic") else
+                (hero_combat.attack_marker(player, hero_combat.synergy_property(player, "ELEMENTAL_ATTACK", hero_combat.ATTACK)) + hero_combat.skill_title("basic")) if target.get("elemental_basic") else
                 turn.get("opponent_actions", {})
                 .get(uid, {})
                 .get("title")
@@ -4799,27 +4882,35 @@ def command_fight(message):
 
         if not load_fight_attacks(game):
             return
+        if not hero_combat.pin_game_modules(game):
+            return
 
-        if not owner_channel:
-            fight_add_player(game, message.from_user)
+        try:
+            if not owner_channel:
+                fight_add_player(game, message.from_user)
 
-        media_ids, sent, caption_mode = ui.send_media_bundle(
-            message.chat.id,
-            event["media"],
-            text=fight_intro(game),
-            keyboard=fight_keyboard(game),
-            thread_id=thread_id
-        )
+            media_ids, sent, caption_mode = ui.send_media_bundle(
+                message.chat.id,
+                event["media"],
+                text=fight_intro(game),
+                keyboard=fight_keyboard(game),
+                thread_id=thread_id
+            )
 
-        game["message_id"] = sent.message_id
-        game["caption_mode"] = caption_mode
-        game["media_ids"] = media_ids
-        GAME_SESSION = game
-        save_game_session()
+            game["message_id"] = sent.message_id
+            game["caption_mode"] = caption_mode
+            game["media_ids"] = media_ids
+            GAME_SESSION = game
+            save_game_session()
+        finally:
+            if GAME_SESSION is not game:
+                hero_combat.release_game_modules(game["id"])
 
 def command_hp(message):
     with GAME_LOCK:
         game = GAME_SESSION
+        if game and not hero_combat.game_modules_ready(game):
+            return
 
         if (
             not game
@@ -4867,6 +4958,9 @@ def callback_fight(call):
 
     with GAME_LOCK:
         game = GAME_SESSION
+        if game and not hero_combat.game_modules_ready(game):
+            bot.answer_callback_query(call.id, hero_combat.MODULE_PAUSED_TEXT, show_alert=True)
+            return
 
         if (
             not game
@@ -5153,6 +5247,8 @@ def resume_game():
     # ===== ВОССТАНОВЛЕНИЕ НЕЗАВЕРШЁННОГО ХОДА =====
     with GAME_LOCK:
         game = GAME_SESSION
+        if game and not hero_combat.game_modules_ready(game):
+            return
         
         sync_channel_phase(
             2 if game and game["type"] == "fight"

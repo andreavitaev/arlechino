@@ -1,9 +1,11 @@
 # ==================== ЛИОНИЯ ====================
 from html import unescape, escape
-from .heros import has_synergy, profile_keys, sacrifice_light, skill_title, unblock_resurrected # type: ignore
-from .heros import player_label, player_emoji, is_samurai, game_text, option_name # type: ignore
+from .heros import synergy_call, synergy_property, race_property, synergy_source, sacrifice_light, skill_title, unblock_resurrected # type: ignore
+from .heros import player_label, player_emoji, game_text, option_name, light_allowed # type: ignore
 
 # ===== ПАРАМЕТРЫ =====
+DESCRIPTION = 'Маленький дух. Что будет, если отдать ему 3 блуждающих огонька?'
+
 ROLL_VALUE = 1
 REVIVE_HP = 1
 DAMAGE_MULTIPLIER = 2
@@ -15,23 +17,38 @@ EFFECT = {
     "player_lines": 30
 }
 
+# ==================== ИГРОВЫЕ СООБЩЕНИЯ ====================
+TEXTS = {
+    'lionia_spent': '{skill}: −{amount} накопления',
+    'lionia_target': 'Воскрешение в следующем ходе: {target}',
+    'lionia_failed': '{skill}: действие недоступно или не хватило огоньков',
+    'lionia_revive_pending': '{skill}: ожидается воскрешение',
+    'lionia_revived': '{skill}: воскрешён',
+    'lionia_double': '{skill}: следующий успешный удар ×{multiplier}',
+    'lionia_guard': '{skill} защитит от следующего смертельного удара.',
+    'lionia_used': '{skill}: урон ×{multiplier}',
+    'lionia_curse_conflict': '(не складывается с эффектом {effect})',
+}
+
+
 # ===== ВАРИАНТЫ ДЕЙСТВИЯ =====
 def is_fairy(player):
-    return has_synergy(player, "fairy")
+    return synergy_property(player, "FAIRY_SUPPORT", False)
 
 def light_cost(player):
-    return LIGHT_COST - (has_synergy(player, "druid"))
+    return LIGHT_COST - synergy_property(player, "LIONIA_DISCOUNT", 0)
 
 def is_empowered(ctx, player, target):
     return (
         ctx["game"]["phase"] == 2
+        and light_allowed(player)
         and target["action_kind"] in ("dice", "hero_attack")
         and bool(player.get("lionia_double"))
-        and (not is_samurai(player) or player.get("fairy_double"))
+        and (not synergy_property(player, "BLOCKS_LIONIA", False) or player.get("fairy_double"))
     )
 
 def can_summon(game, player, light):
-    if light is None or player["hp"] <= 0 or (profile_keys(player)[0] == "harpy" or is_samurai(player)):
+    if light is None or player["hp"] <= 0 or not light_allowed(player) or (race_property(player, "BLOCKS_LIONIA", False) or synergy_property(player, "BLOCKS_LIONIA", False)):
         return False
     if is_fairy(player):
         return bool(skill_title("fairy"))
@@ -49,22 +66,7 @@ def light_payment(game, player, light, mode):
     if not remaining or mode != "double" or not is_fairy(player):
         return payment if not remaining else None
 
-    actions = game["turn"].get("opponent_actions", {})
-    for ally in game["players"]:
-        if ally["id"] == player["id"] or ally["hp"] <= 0:
-            continue
-        action = actions.get(ally["id"], {})
-        reserve = int(
-            action.get("effect_id") == "scarlet_bind"
-            and action.get("choice", {}).get("mode") == "light"
-        )
-        count = min(remaining, max(0, light.level(ally) - reserve))
-        if count:
-            payment.append((ally, count))
-            remaining -= count
-        if not remaining:
-            return payment
-    return None
+    return synergy_call(player, "borrow_light", game, player, light, payment, remaining)
 
 def can_revive(player):
     return player["hp"] <= 0 and player.get("lionia_revive_turn") is None
@@ -88,8 +90,12 @@ def opponent_choices(game, player, load_buff):
 
     if light.level(player) < light_cost(player):
         return choices
+    if skill_title("light_in_darkness"):
+        for ally in game["players"]:
+            if ally["hp"] > 0 and ally.get("berserker_beast", 0) > 0:
+                choices.append({"label": f'{skill_title("light_in_darkness")} — {unescape(ally["tag"].split(">", 1)[-1].removesuffix("</a>"))}', "mode": "sanity", "target_id": ally["id"]})
 
-    kunoichi = has_synergy(player, "kunoichi")
+    kunoichi = synergy_property(player, "LIONIA_GUARD", False)
     if kunoichi:
         if not player.get("lionia_guard"):
             choices.append({"label": skill_title("lionia_guard"), "mode": "guard"})
@@ -103,7 +109,7 @@ def opponent_choices(game, player, load_buff):
     }
 
     for ally in game["players"]:
-        if ally["id"] in queued or not can_revive(ally) or (not fairy and (profile_keys(ally)[0] == "harpy" or is_samurai(ally))):
+        if ally["id"] in queued or not light_allowed(ally) or not can_revive(ally) or (not fairy and (race_property(ally, "BLOCKS_LIONIA", False) or synergy_property(ally, "BLOCKS_LIONIA", False))):
             continue
 
         tag = ally["tag"]
@@ -125,16 +131,23 @@ def apply_support(ctx, player, choice, report):
     fairy = is_fairy(player)
     mode = choice["mode"]
     prefix = "fairy" if fairy else "lionia"
-    if not can_summon(game, player, light) or not skill_title(f"{prefix}_{mode}"):
+    if not can_summon(game, player, light) or not skill_title("light_in_darkness" if mode == "sanity" else f"{prefix}_{mode}"):
         report["lionia_failed"] = True
         return
 
     target_id = choice.get("target_id", player["id"])
     recipient = next((p for p in game["players"] if p["id"] == target_id), None)
-    if recipient is None or (not fairy and (profile_keys(recipient)[0] == "harpy" or is_samurai(recipient))):
+    if recipient is None or (not fairy and (race_property(recipient, "BLOCKS_LIONIA", False) or synergy_property(recipient, "BLOCKS_LIONIA", False))):
         report["lionia_failed"] = True
         return
-    if mode == "revive":
+    if mode != "sanity" and not light_allowed(recipient):
+        report["lionia_failed"] = True
+        return
+    if mode == "sanity":
+        if recipient["hp"] <= 0 or not recipient.get("berserker_beast", 0):
+            report["lionia_failed"] = True
+            return
+    elif mode == "revive":
         if not can_revive(recipient):
             report["lionia_failed"] = True
             return
@@ -146,7 +159,7 @@ def apply_support(ctx, player, choice, report):
             report["lionia_failed"] = True
             return
     elif mode == "guard":
-        if not has_synergy(player, "kunoichi") or player.get("lionia_guard"):
+        if not synergy_property(player, "LIONIA_GUARD", False) or player.get("lionia_guard"):
             report["lionia_failed"] = True
             return
     else:
@@ -167,15 +180,15 @@ def apply_support(ctx, player, choice, report):
     if borrowed:
         report["fairy_borrowed_light"] = borrowed
 
-    if mode == "revive":
+    if mode == "sanity":
+        report["sanity_restored"] = synergy_call(recipient, "sanity", recipient, ctx["turn"]["number"], 2, default=0)
+    elif mode == "revive":
         recipient["lionia_revive_turn"] = ctx["turn"]["number"] + 1
-        if fairy:
-            recipient["fairy_revive_pending"] = True
+        synergy_call(player, "support_flags", recipient, mode)
         report["lionia_target"] = player_label(recipient)
     elif mode == "double":
         recipient["lionia_double"] = True
-        if fairy:
-            recipient["fairy_double"] = True
+        synergy_call(player, "support_flags", recipient, mode)
     else:
         player["lionia_guard"] = True
 
@@ -202,7 +215,7 @@ def on_player_start(ctx, player, target):
     if report:
         target["report"].update(report)
         if player["hp"] <= 0:
-            target.update(skip_comparison=True, result=game_text('fairy_curse_fallen', effect=escape(option_name("Эффекты", "fairy_curse"))))
+            target.update(skip_comparison=True, result=game_text('fairy_curse_fallen', effect=escape(option_name("Эффекты", "fairy_curse")), templates=race_property(player, 'TEXTS')))
 
 # ===== ВОСКРЕШЕНИЕ =====
 def on_turn_start(game):
@@ -212,7 +225,7 @@ def on_turn_start(game):
         if due is not None and due <= game["turn_number"]:
             player.pop("lionia_revive_turn", None)
             fairy_revive = player.pop("fairy_revive_pending", False)
-            if is_samurai(player) and not (fairy_revive or any(is_fairy(p) for p in game["players"])):
+            if synergy_property(player, "BLOCKS_LIONIA", False) and not (fairy_revive or any(is_fairy(p) for p in game["players"])):
                 continue
 
             if player["hp"] <= 0:
@@ -257,39 +270,41 @@ def player_lines(data, title):
     lines = []
 
     if spent := data.get("lionia_spent"):
-        lines.append(game_text('lionia_spent', skill=name, amount=spent))
+        lines.append(game_text('lionia_spent', skill=name, amount=spent, templates=TEXTS))
 
     if borrowed := data.get("fairy_borrowed_light"):
-        lines.append(game_text('fairy_borrowed_light', amount=borrowed))
+        lines.append(game_text('fairy_borrowed_light', amount=borrowed, templates=getattr(synergy_source('fairy', data), 'TEXTS', None) if '_synergy_versions' in data or data.get('_hero_game_id') else None))
 
     if data.get("lionia_target"):
         lines.append(
-            game_text('lionia_target', target=data["lionia_target"])
+            game_text('lionia_target', target=data["lionia_target"], templates=TEXTS)
         )
 
+    if data.get("sanity_restored"):
+        lines.append(f'{escape(skill_title("light_in_darkness"))}: −{data["sanity_restored"]} накопления Зверя Тьмы')
     if data.get("lionia_failed"):
-        lines.append(game_text('lionia_failed', skill=name))
+        lines.append(game_text('lionia_failed', skill=name, templates=TEXTS))
 
     if data.get("lionia_revive_turn"):
-        lines.append(game_text('lionia_revive_pending', skill=name))
+        lines.append(game_text('lionia_revive_pending', skill=name, templates=TEXTS))
 
     if data.get("lionia_revived"):
-        lines.append(game_text('lionia_revived', skill=name))
+        lines.append(game_text('lionia_revived', skill=name, templates=TEXTS))
 
     if data.get("lionia_double"):
         lines.append(
-            game_text('lionia_double', skill=name, multiplier=DAMAGE_MULTIPLIER)
+            game_text('lionia_double', skill=name, multiplier=DAMAGE_MULTIPLIER, templates=TEXTS)
         )
 
     if data.get("lionia_guard"):
-        lines.append(game_text('lionia_guard', skill=escape(option_name("Названия способностей", "lionia"))))
+        lines.append(game_text('lionia_guard', skill=escape(option_name("Названия способностей", "lionia")), templates=TEXTS))
 
     if data.get("lionia_used"):
-        text = game_text('lionia_used', skill=name, multiplier=DAMAGE_MULTIPLIER)
+        text = game_text('lionia_used', skill=name, multiplier=DAMAGE_MULTIPLIER, templates=TEXTS)
         if "lionia_damage_before" in data and "lionia_damage_after" in data:
             text += f' ({data["lionia_damage_before"]} → {data["lionia_damage_after"]})'
         elif data.get("fairy_curse_hit"):
-            text += " " + game_text('lionia_curse_conflict', effect=escape(option_name("Эффекты", "fairy_curse")))
+            text += " " + game_text('lionia_curse_conflict', effect=escape(option_name("Эффекты", "fairy_curse")), templates=TEXTS)
         lines.append(text)
 
     return lines
