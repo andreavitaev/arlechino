@@ -233,8 +233,13 @@ def card_lines_0(data):
         lines.append("🧠 Рафаил" if data.get("demon_raphael") else "Великий мудрец")
         for key, n in data["demon_analysis"].items():
             n = min(maximum, n)
-            label = h.skill_title(key.split(":")[-1]) or key
-            lines.append(f'{h.escape(label)}: {h.stack_bar(n, maximum)} {n}/{maximum} | −{n*10}% урона')
+            skill_key = key.rsplit(":", 1)[-1]
+            label = (
+                h.escape(h.skill_title(skill_key))
+                or data.get("_ability_title", h.skill_title)(skill_key)
+                or h.escape(key)
+            )
+            lines.append(f'{label}: {h.stack_bar(n, maximum)} {n}/{maximum} | −{n*10}% урона')
         for key, title, evolved in (("demon_knowledge", "🧠 Знания", "demon_raphael"), ("demon_absorption", "🕳 Поглощение", "demon_beelzebub")):
             n = data[key]
             lines.append(f'{title}: {"пробуждён" if data.get(evolved) else h.stack_bar(n, 5) + f" {n}/5"}')
