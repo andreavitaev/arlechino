@@ -1696,6 +1696,10 @@ def callback_check(call):
             )
             return
 
+        if not game.get("chat_instance") and call.chat_instance:
+            game["chat_instance"] = call.chat_instance
+            save_game_session()
+
         players = game["players"]
 
         player_ids = [player["id"] for player in players]
@@ -2593,9 +2597,19 @@ def confirm_skill(call):
             )
             return
 
-        # Подтверждённое обычное сообщение уже привязано к чату и теме.
-        # Для восстановленных старых игр сохраняем идентификатор чата.
-        if same_message and not game.get("chat_instance") and call.chat_instance:
+        if (
+            not game.get("chat_instance")
+            and call.chat_instance
+            and (
+                same_message
+                or (
+                    same_inline
+                    and game["type"] == "check"
+                    and call.from_user.id == OWNER_ID
+                    and not hero_social
+                )
+            )
+        ):
             game["chat_instance"] = call.chat_instance
             save_game_session()
 
