@@ -1192,7 +1192,7 @@ def _apply_support(game, player, item, won, roll, gap, report):
             report['note'] = 'Применение сорвано.'
         elif mode == 'potion' and _potion_allowed(game, player):
             player['potion_until'] = number + 3
-            mana_note = ', +4 маны/ход' if heros.class_property(player, "POTION_MANA", True) and heros.synergy_property(player, "POTION_MANA", True) else ''
+            mana_note = ', +4 маны/ход' if heros.synergy_property(player, "POTION_MANA", heros.class_property(player, "POTION_MANA", True)) else ''
             report['note'] = f'{escape(heros.skill_title("regen_potion"))}: +2 HP/ход{mana_note}, 3 хода.'
         elif mode == 'light' and (light := _resource('wandering_light')):
             light.activate(player)
@@ -1451,7 +1451,7 @@ def _resolve_fight(game):
             if potion_before[uid] >= number and not blocked:
                 healed = heros.restore_resource(p, 'hp', 2)
                 mana = 0
-                if heros.class_property(p, "POTION_MANA", True) and heros.synergy_property(p, "POTION_MANA", True):
+                if heros.synergy_property(p, "POTION_MANA", heros.class_property(p, "POTION_MANA", True)):
                     mana = heros.restore_resource(p, 'mana', 4)
                 restored = ([f'+{healed} HP'] if healed else []) + ([f'+{mana} маны'] if mana else [])
                 if restored:

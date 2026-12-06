@@ -1594,102 +1594,207 @@ def player_snapshot(player, completed_turn):
         result.update(hook(player, completed_turn) or {})
     return result
 
-def receive_damage(ctx, player, target, damage, *, record_hit=True, attacker=None):
-    """Применяет уже рассчитанный урон, включая Праведный щит и защиту Лионии.
-
-    В дуэли передаётся список союзников через ctx['allies']; в бою с
-    персонажем все герои являются союзниками. Самоурон сюда не передаётся.
-    """
+def receive_damage(ctx, player, target, damage, *, record_hit=True, attacker=None, direct_hp=False):
+    """Применяет рассчитанный урон с учётом защиты и перенаправления."""
     if damage <= 0 or player["hp"] <= 0:
         return 0
+
+    bypass_percent = 100 if direct_hp else combat_value(
+        attacker, "direct_hp_percent", 0
+    )
+
+    if bypass_percent and attacker is not None and mercenary_blocks_attack(attacker, player):
+        return 0
+
     turn = ctx["turn"]["number"]
     allies = ctx["allies"] if "allies" in ctx else ctx["game"]["players"]
     eligible = ctx["turn"].get("player_ids")
-    paladin = next((ally for ally in allies
-                    if ally["id"] != player["id"] and ally["hp"] > 0
-                    and (eligible is None or ally["id"] in eligible)
-                    and synergy_property(ally, "PROTECTS_ALLIES", False) and support_allowed(ally, player)), None)
+
+    paladin = None if direct_hp else next((
+        ally for ally in allies
+        if ally["id"] != player["id"]
+        and ally["hp"] > 0
+        and (eligible is None or ally["id"] in eligible)
+        and synergy_property(ally, "PROTECTS_ALLIES", False)
+        and support_allowed(ally, player)
+    ), None)
+
     recipient = paladin if paladin is not None else player
     penetration = target.get("light_penetration", False)
-    if paladin is not None:
-        damage = protected_damage(damage, synergy_property(paladin, "SHIELD_PROTECTION", 10), penetration=penetration)
-    # Ня~<3: только фактическая цель, если её не прикрыл Паладин.
-    # Переносим один раз, без цепочки перенаправлений.
+
+    # Перенаправление урона.
     redirected = False
-    if paladin is None:
-        recipient = synergy_call(player, "redirect", ctx, player, target, allies, eligible, default=player)
+    if paladin is None and not direct_hp:
+        recipient = synergy_call(
+            player, "redirect", ctx, player, target,
+            allies, eligible, default=player
+        )
         redirected = recipient is not player
+
+    # Часть урона, которую нельзя перенаправить.
+    direct_actual = 0
+    if recipient is not player and bypass_percent:
+        bypass_damage = scale(damage, bypass_percent)
+        damage -= bypass_damage
+        bypass_percent = 0
+
+        if bypass_damage:
+            direct_actual = receive_damage(
+                ctx, player, target, bypass_damage,
+                record_hit=record_hit,
+                attacker=attacker,
+                direct_hp=True
+            )
+
+    if paladin is not None:
+        damage = protected_damage(
+            damage,
+            synergy_property(paladin, "SHIELD_PROTECTION", 10),
+            penetration=penetration
+        )
+
     if attacker is not None and mercenary_blocks_attack(attacker, recipient):
-        return 0
-    # Мягкая шёрстка относится к тому, кто действительно получает удар.
+        return direct_actual
+
+    # Процентная защита.
     damage = neko_incoming_damage(recipient, damage)
+
     source = synergy_source("druid", recipient)
     if source and light_allowed(recipient):
-        damage = source.protect_recipient(ctx, recipient, damage, penetration)
-    damage = synergy_call(recipient, "incoming_protection", ctx, recipient, damage, penetration, default=damage)
-    damage = combat_value(recipient, "adapt_damage", damage, target, ctx, attacker)
-    damage, mana_loss = elemental_split_damage(recipient, damage)
-    if mana_loss:
-        losses = ctx.setdefault("elemental_mana_losses", {})
-        losses[recipient["id"]] = losses.get(recipient["id"], 0) + mana_loss
-    damage = absorb_shadow_clone(ctx, recipient, damage, attacker, penetration=penetration)
-    before_mana = recipient["mana"]
-    recipient_target = target if recipient is player else {**target, "report": ctx.setdefault("hero_extra_reports", {}).setdefault(recipient["id"], {})}
-    damage = combat_value(recipient, "damage_resource", damage, recipient_target, ctx)
-    mana_loss += before_mana - recipient["mana"]
-    guarded = damage >= recipient["hp"] and light_allowed(recipient) and recipient.pop("lionia_guard", False)
+        damage = source.protect_recipient(
+            ctx, recipient, damage, penetration
+        )
+
+    damage = synergy_call(
+        recipient, "incoming_protection",
+        ctx, recipient, damage, penetration,
+        default=damage
+    )
+
+    damage = combat_value(
+        recipient, "adapt_damage",
+        damage, target, ctx, attacker
+    )
+
+    # Разделение обычного урона и прямого урона по HP.
+    bypass_damage = scale(damage, bypass_percent)
+    damage -= bypass_damage
+    mana_loss = 0
+
+    recipient_target = target if recipient is player else {
+        **target,
+        "report": ctx.setdefault(
+            "hero_extra_reports", {}
+        ).setdefault(recipient["id"], {})
+    }
+
+    if damage or not bypass_percent:
+        damage, mana_loss = elemental_split_damage(recipient, damage)
+
+        if mana_loss:
+            losses = ctx.setdefault("elemental_mana_losses", {})
+            losses[recipient["id"]] = losses.get(
+                recipient["id"], 0
+            ) + mana_loss
+
+        damage = absorb_shadow_clone(
+            ctx, recipient, damage, attacker,
+            penetration=penetration
+        )
+
+        before_mana = recipient["mana"]
+
+        damage = combat_value(
+            recipient, "damage_resource",
+            damage, recipient_target, ctx
+        )
+
+        mana_loss += before_mana - recipient["mana"]
+
+    damage += bypass_damage
+
+    # Защита от смертельного удара.
+    guarded = (
+        damage >= recipient["hp"]
+        and light_allowed(recipient)
+        and recipient.pop("lionia_guard", False)
+    )
+
     if guarded:
         damage = max(0, recipient["hp"] - 1)
+
         if paladin is None and not redirected:
-            target["result"] = game_text('lionia_saved', skill=escape(option_name("Названия способностей", "lionia")))
+            target["result"] = game_text(
+                "lionia_saved",
+                skill=escape(option_name("Названия способностей", "lionia"))
+            )
     else:
-        damage = combat_value(recipient, "survive_damage", damage, recipient_target, ctx)
-    # Скрытый клинок: учитываем добивающий прямой удар после защиты,
-    # но до ограничения оставшимися HP. Спасение Лионией исключает смерть.
-    synergy_call(recipient, "before_fatal_hit", ctx, recipient, damage)
+        damage = combat_value(
+            recipient, "survive_damage",
+            damage, recipient_target, ctx
+        )
+
+    synergy_call(
+        recipient, "before_fatal_hit",
+        ctx, recipient, damage
+    )
+
     actual = max(0, min(recipient["hp"], damage))
     lose_hp(recipient, actual, enemy_damage=True)
-    combat_event(recipient, "received_hit", recipient_target, ctx, attacker, actual, mana_loss)
+
+    combat_event(
+        recipient, "received_hit",
+        recipient_target, ctx, attacker,
+        actual, mana_loss
+    )
+
     if (actual or mana_loss) and record_hit:
-        ctx.setdefault("damage_events", []).append((recipient["id"], actual, mana_loss))
-    if (actual or mana_loss) and record_hit and all(p["id"] != recipient["id"] for p in ctx["hits"]):
+        ctx.setdefault("damage_events", []).append(
+            (recipient["id"], actual, mana_loss)
+        )
+
+    if (actual or mana_loss) and record_hit and all(
+        p["id"] != recipient["id"] for p in ctx["hits"]
+    ):
         ctx["hits"].append(recipient)
+
     if redirected:
-        synergy_call(player, "redirect_report", ctx, player, recipient, target, actual, mana_loss)
-        return 0
+        synergy_call(
+            player, "redirect_report",
+            ctx, player, recipient, target,
+            actual, mana_loss
+        )
+        return direct_actual
+
     if paladin is None:
         return actual
 
-    synergy_call(paladin, "shield_report", ctx, paladin, target, actual, guarded)
-    return 0
+    synergy_call(
+        paladin, "shield_report",
+        ctx, paladin, target, actual, guarded
+    )
+
+    return direct_actual
 
 # ===== ДРУИД: ЖИЗНЬ БЕЗОТВЕТНА =====
-
-
 def life_tree_remaining(player, completed_turn):
     if player["hp"] <= 0 or race_property(player, "BLOCKS_LIFE_TREE", False) or class_property(player, "BLOCKS_LIFE_TREE", False):
         return 0
     return max(0, player.get("life_tree_until", 0) - completed_turn)
 
-
 def life_tree_target(player, recipient, number):
     module = synergy_module(player, "druid")
     return module.life_tree_target(player, recipient, number) if module is not None else False
-
 
 def life_tree_available(game, player, number):
     module = synergy_module(player, "druid")
     return module.life_tree_available(game, player, number) if module is not None else False
 
-
 def apply_life_tree(game, player, recipient, number, report):
     module = synergy_module(player, "druid")
     return module.apply_life_tree(game, player, recipient, number, report) if module is not None else False
 
-
 # ===== КУНАИЧИ: ТЕНЕВОЙ ДВОЙНИК И СКРЫТЫЙ КЛИНОК =====
-
-
 def shadow_clone_available(player, number):
     module = synergy_module(player, "kunoichi")
     return module.shadow_clone_available(player, number) if module is not None else False
