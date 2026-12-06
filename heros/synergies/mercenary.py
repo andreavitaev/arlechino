@@ -10,7 +10,8 @@ CLASS = 'warrior'
 EMOJI = '🪚'
 
 # ==================== ПАРАМЕТРЫ ====================
-MERCENARY_INTUITION = h.Action("basic", (0, 0, 0))
+MERCENARY_INTUITION = h.Action("basic", (0, 0, 1))
+POTION_MANA = True
 
 # ==================== ИГРОВЫЕ СООБЩЕНИЯ ====================
 TEXTS = {
@@ -28,7 +29,7 @@ def actions(player, actions):
     return (
         MERCENARY_INTUITION,
         replace(actions[1], media_key="mercenary_slash"),
-        h.Action("break", (1, 1, 1), 6, catalog_key="mercenary_parry"),
+        h.Action("break", (1, 1, 1), 2, catalog_key="mercenary_parry"),
         h.Action("blade", (4, 8, 12), catalog_key="mercenary_visceral"),
     )
 
@@ -46,6 +47,8 @@ def card_lines_0(data):
     if "mercenary_beast" in data:
         n = data["mercenary_beast"]
         lines.append(f'🩸 Кровожадность: {h.stack_bar(n, 3)} {n}/3')
+        if n >= 3:
+            lines.append("𝕳𝖊𝖆𝖗𝖙 𝖎𝖓 𝖒𝖞 𝖍𝖆𝖓𝖉𝖘: 30% урона напрямую в HP")
     if data.get("mercenary_parried"):
         lines.append("🔆 Парирование: атака прервана.")
     if data.get("mercenary_rally"):
@@ -100,7 +103,6 @@ def action_allowed(player, action, opponent, number):
         return opponent.get("vulnerability", {}).get(str(player["id"]), 0) >= number
     return True
 
-
 def parry(player, opponent, action, roll, physical, report, number):
     if not physical or player.get("mercenary_beast", 0) >= 3 or not action or action.key not in ("basic", "break"):
         return False
@@ -111,18 +113,17 @@ def parry(player, opponent, action, roll, physical, report, number):
     report["mercenary_parried"] = True
     return True
 
-
 def penetration(player, value, action, gap):
     return 50 if action and action.key == "blade" else value
-
 
 def outgoing_damage(player, damage, magical):
     return h.scale(damage, 100 + 10 * min(3, player.get("mercenary_beast", 0))) if not magical else damage
 
+def direct_hp_percent(player, value):
+    return 30 if player.get("mercenary_beast", 0) >= 3 else value
 
 def received_hit(player, target, ctx, attacker, actual, mana):
     player["mercenary_loss"] = player.get("mercenary_loss", 0) + actual
-
 
 def combat_hit(player, opponent, action, gap, report, number):
     if mercenary_blocks_attack(player, opponent):
@@ -133,18 +134,21 @@ def combat_hit(player, opponent, action, gap, report, number):
         opponent.get("vulnerability", {}).pop(str(player["id"]), None)
     if gap > 0 and player.get("regen_block_until", 0) < number:
         percent = (10, 25, 50)[min(3, gap) - 1]
-        report["mercenary_rally"] = h.restore_resource(player, "hp", h.scale(player.get("mercenary_previous_loss", 0), percent))
+        report["mercenary_rally"] = report.get("mercenary_rally", 0) + h.restore_resource(
+            player, "hp", h.scale(player.get("mercenary_previous_loss", 0), percent)
+            )
     player["mercenary_previous_loss"] = 0
-
 
 def combat_end(player, game, number, report):
     player["mercenary_previous_loss"] = player.pop("mercenary_loss", 0)
 
-
 def comparison_result(player, gap):
     if gap <= -3:
         player["mercenary_beast"] = 0
-
+    elif gap < 0:
+        player["mercenary_beast"] = max(
+            0, player.get("mercenary_beast", 0) - 1
+        )
 
 def snapshot(player, number):
     return {"mercenary_beast": player.get("mercenary_beast", 0)}
@@ -162,4 +166,4 @@ def social_context(player, opponent, selected, total, other, number, immune):
 
 EFFECT.update({"action_allowed": 0, "parry": 0, "penetration": 0, "outgoing_damage": 0,
                "received_hit": 0, "combat_hit": 10, "combat_end": 0, "comparison_result": 0,
-               "snapshot": 0, "social_context": 0})
+               "snapshot": 0, "social_context": 0, "direct_hp_percent": 0,})
