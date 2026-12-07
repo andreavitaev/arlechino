@@ -25,6 +25,11 @@ ACTIONS = (
 )
 
 # ==================== ПАССИВНЫЕ СПОСОБНОСТИ И СЛАБОСТИ ====================
+ACTION_DESCRIPTIONS = {
+    'assassin_shade': 'Накладывает Теневую магию.',
+    'assassin_veil': 'Накладывает Теневую магию.',
+}
+
 def damage_percent(player, magical):
     return 100 if h.is_samurai(player) else DAMAGE_PERCENT
 

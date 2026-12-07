@@ -42,6 +42,10 @@ def life_tree_target(player, recipient, number):
             and not h.race_property(recipient, "BLOCKS_LIFE_TREE", False) and not h.class_property(recipient, "BLOCKS_LIFE_TREE", False)
             and not h.life_tree_remaining(recipient, number - 1))
 
+ACTION_DESCRIPTIONS = {
+    'druid_life_tree': 'Снижает входящий урон цели на 45% в течение 3 ходов.',
+}
+
 def action_key(action, default):
     return f"druid_{action.key}" if action.key != "basic" else default
 
@@ -77,7 +81,9 @@ def protect_recipient(ctx, recipient, damage, penetration):
 # ==================== СОЦИАЛЬНЫЕ НАВЫКИ ====================
 SOCIAL_COOLDOWN = 2
 SOCIAL_ACTIONS = {'social_god_word': 'social_god_word'}
-SOCIAL_DESCRIPTIONS = {'social_god_word': '+1 к своему кубику'}
+SOCIAL_DESCRIPTIONS = {
+    'social_god_word': 'Беседа о вере: +1 к своему кубику.',
+}
 SOCIAL_KEYWORDS = {'social_god_word': ('господ', 'бог', 'вер', 'религи', 'молитв', 'свят', 'догмат', 'благослов', 'храм', 'проповед', 'писани', 'грех', 'покаяни', 'божеств', 'священ')}
 
 def social_modifiers(selected, opponent_race, immune):

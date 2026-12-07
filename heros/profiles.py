@@ -356,17 +356,16 @@ def _show_effect_page(profile, page, active=None, user_id=None):
                 lines.append(f"<b>{escape(label)}</b>\n{description}")
 
     if page == "battle":
-        actions = ["<b>Действия класса</b>"]
-        for action in heros.available_actions(kind, identity):
-            cost = " " + heros.game_text("cost_mana", mana=action.cost) if action.cost else " " + heros.game_text("cost_physical") if action.damage_type == "physical" else " · магическая атака"
-            power = "/".join(map(str, action.power))
-            effect = heros.game_text("profile_boost", multiplier=heros.boost_multiplier(action)) if action.boost else f"{power}%" if action.healing else power
-            marker = heros.attack_marker(identity, action)
-            title = escape(heros.action_title(kind, action, identity))
-            for hook in heros.hero_module_hooks(modules, "profile_action"):
-                effect, cost = hook(identity, action, effect, cost)
-            actions.append(f"{marker}{title} — {effect}{cost}")
-        if len(actions) > 1:
+        hp, mana = heros.limits(race, kind, 1, synergy=synergy.thumbnail_key if synergy else "", player=identity)
+        preview = {"hp": hp, "max_hp": hp, "mana": mana, "max_mana": mana, **identity,
+                   "_action_catalog": active is None}
+        actions = ["<b>Действия класса</b>", "<i>Урон до защиты цели и одноразовых усилений.</i>"]
+        for action in heros.available_actions(kind, preview):
+            effect, cost = heros.action_display(preview, action)
+            marker = heros.attack_marker(preview, action)
+            title = escape(heros.action_title(kind, action, preview))
+            actions.append(f"{marker}{title} — {escape(effect + cost)}")
+        if len(actions) > 2:
             lines.append("\n".join(actions))
 
     if len(lines) == 1:

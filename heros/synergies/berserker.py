@@ -53,6 +53,12 @@ EFFECT = {
 # ==================== ДОСПЕХИ И ЗВЕРЬ ТЬМЫ ====================
 STATE_KEYS = ("berserker_armor", "berserker_beast", "berserker_last_breath", "berserker_armor_off_turn", "berserker_sanity_turn", "berserker_remove_turn")
 
+ACTION_DESCRIPTIONS = {
+    'berserker_slayer': 'При крит. успехе игнорирует 30% защиты.',
+    'berserker_equip': 'Надеть доспехи при HP ≤50%: усиление атак ценой HP.',
+    'berserker_remove': 'Снять доспехи: при 4/5 Зверя Тьмы шанс 50%.',
+}
+
 def actions(player, actions):
     return (
         actions[0],
@@ -177,7 +183,10 @@ def card_lines_1(data):
 
 SOCIAL_ACTIONS = {key: key for key in ("social_berserker_threat", "social_berserker_trust")}
 SOCIAL_KEYWORDS = {"social_berserker_threat": ("угроз", "запуг"), "social_berserker_trust": ("довер", "друж")}
-SOCIAL_DESCRIPTIONS = {"social_berserker_threat": "−1 к кубику собеседника", "social_berserker_trust": "−1 при попытке завоевать доверие"}
+SOCIAL_DESCRIPTIONS = {
+    'social_berserker_threat': 'Запугивание: −1 к кубику соперника, кроме иммунных.',
+    'social_berserker_trust': 'Попытка расположить к себе незнакомца: −1 к своему кубику.',
+}
 
 def social_context(player, opponent, selected, total, other, number, immune):
     result = []

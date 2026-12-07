@@ -2075,9 +2075,11 @@ def inline_skills(query):
                         keyboard.add(types.InlineKeyboardButton(
                             "Подтвердить", callback_data=f"effect:apply:0:{token}",
                         ))
-                        description = getattr(effect, "DESCRIPTION", "")
-                        if choice.get("reply_target"):
-                            description = hero_combat.game_text("support_reply_description")
+                        description = hero_combat.choice_description(
+                            actor, choice,
+                            action_choice=key == "hero_action" and choice.get("kind") in ("hero_attack", "healing"),
+                            fallback=getattr(effect, "DESCRIPTION", "")
+                        )
 
                         thumbnail_key = choice.get("media_key") or skill_key
                         if (

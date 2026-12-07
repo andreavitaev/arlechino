@@ -893,6 +893,63 @@ def boost_multiplier(action):
     return str(whole) + (f",{fraction:02d}".rstrip("0") if fraction else "")
 
 
+def action_cost(player, action):
+    if action.key in synergy_property(player, "ALL_MANA_ACTIONS", ()):
+        return " " + game_text("cost_all_mana")
+    return " " + game_text("cost_mana", mana=action.cost)
+
+
+def action_display(player, action):
+    """Параметры навыка до защиты цели и случайных/одноразовых усилений."""
+    cost = action_cost(player, action)
+    power = action.power
+    if action.boost:
+        effect = f"Следующая атака ×{boost_multiplier(action)}"
+    elif action.healing:
+        unit = "HP" if action.healing == "hp" else "маны"
+        effect = f"Восстановление {'/'.join(map(str, power))}% макс. {unit} цели"
+    else:
+        magical = is_magical_attack(player, action)
+        power = tuple(critical_damage(
+            player, _hero_damage(player, damage, magical, action=action), gap, {}
+        ) if damage > 0 else 0 for gap, damage in enumerate(power, 1))
+        effect = f"{'Магический' if magical else 'Физический'} урон {'/'.join(map(str, power))} (разница 1/2/3+)"
+        if action.natural_roll_power:
+            roll, damage = action.natural_roll_power
+            extra = _hero_damage(player, damage, magical, action=action)
+            effect += f"; при кубике {roll}+ — {extra} до крит. бонуса"
+    for hook in hero_module_hooks(combat_modules(player), "profile_action"):
+        effect, cost = hook(player, action, effect, cost)
+    return effect, cost
+
+
+def choice_description(player, choice, *, action_choice=False, fallback=""):
+    """Короткий текст inline; частные эффекты принадлежат модулям героя."""
+    key = choice.get("skill_key") or choice.get("key") or choice.get("mode")
+    action = _selected_action(player, choice) if action_choice else None
+    details = action_display(player, action)[0] if action is not None else ""
+    note = next((text for module in reversed(combat_modules(player))
+                 if (text := getattr(module, "ACTION_DESCRIPTIONS", {}).get(key))), "")
+    if not note:
+        note = {
+            "hp": "Текущие HP, мана и эффекты участников",
+            "regen_potion": ("+2 HP и +4 маны за ход, 3 хода" if synergy_property(
+                player, "POTION_MANA", class_property(player, "POTION_MANA", True))
+                else "+2 HP за ход, 3 хода"),
+            "wandering_light": "Накопить огонёк для восстановления HP и маны",
+            "lionia_double": "Удвоить следующую успешную атаку",
+            "fairy_double": "Удвоить следующую успешную атаку цели",
+            "lionia_revive": "Воскресить союзника с 1 HP",
+            "fairy_revive": "Воскресить союзника с 1 HP",
+            "lionia_guard": "Пережить смертельный удар с 1 HP",
+            "help_sanity": "Снять 1 накопление Зверя Тьмы у союзника",
+            "light_in_darkness": "Снять 2 накопления Зверя Тьмы у союзника",
+        }.get(key, "")
+    if details and note:
+        return f"{details}. {note}"
+    return details or note or choice.get("description") or fallback
+
+
 def action_key(kind, action, player=None):
     default = "basic" if action.key == "basic" else action.catalog_key or f"{kind}_{action.key}"
     return synergy_call(player, "action_key", action, default, default=default) if player is not None else default
@@ -1439,7 +1496,7 @@ def opponent_choices(game, player, load_buff):
         if action.key == "basic" or action.cost > player["mana"] or not action_allowed(player, action, game, number):
             continue
         prefix = attack_marker(player, action)
-        price = " " + game_text('cost_all_mana') if action.key in synergy_property(player, "ALL_MANA_ACTIONS", ()) else " " + game_text('cost_mana', mana=action.cost) if action.cost else ""
+        price = action_cost(player, action)
         choices.append({
             "label": f"{prefix}{action_title(kind, action, player)}{price}", "mode": action.key,
             "kind": "healing" if action.support else "hero_attack",

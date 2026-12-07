@@ -58,6 +58,12 @@ def crystal_turn_end(player, report, *, blocked=False):
     if player["hp"] > 0 and not blocked and (marks := crystal_marks(player)):
         report["crystal_mana"] = h.restore_resource(player, "mana", 2 * marks)
 
+ACTION_DESCRIPTIONS = {
+    'mage_spark': '40% шанс наложить Гео.',
+    'mage_wave': '40% шанс наложить Гео.',
+    'mage_storm': '40% шанс наложить Гео.',
+}
+
 def actions(player, actions):
     return (ELEMENTAL_ATTACK, *actions[1:])
 

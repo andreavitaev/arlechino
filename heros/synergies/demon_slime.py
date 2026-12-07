@@ -61,6 +61,14 @@ def combat_roll(player, roll, opponent, attack_id):
     return roll + int(bool(active(player, "raphael") and player.get("demon_analysis", {}).get(attack_id, 0) >= 5))
 
 # ==================== ХИЩНИК И ОБЖОРСТВО ====================
+ACTION_DESCRIPTIONS = {
+    'demon_predator': '1 метка тьмы; крит. успех поглощает усиление. Вельзевул — любое попадание.',
+    'demon_gluttony': 'Поглощает усиление и активирует собственные метки тьмы.',
+    'demon_ramiris': 'При победе +50% недостающей маны, даже под Долгом жизни. КД 3 хода.',
+    'demon_evolve_raphael': 'Пробудить Рафаила: анализ до 5 меток, −15% цены магии.',
+    'demon_evolve_beelzebub': 'Пробудить Вельзевула: усилить магию и поглощение.',
+}
+
 def actions(player, actions):
     return (
         actions[0],
@@ -227,7 +235,12 @@ def combat_end(player, game, number, report):
 
 # ==================== СОЦИАЛЬНЫЕ ПРОВЕРКИ ====================
 SOCIAL_ACTIONS = {key: key for key in ("social_demon_peace", "social_demon_dominance", "social_demon_diplomacy", "social_demon_prejudice")}
-SOCIAL_DESCRIPTIONS = {"social_demon_peace": "+1 при заключении союза", "social_demon_dominance": "−1 к кубику собеседника", "social_demon_diplomacy": "+1 при переговорах с другими расами, кроме людей", "social_demon_prejudice": "−1 при попытке завоевать доверие света"}
+SOCIAL_DESCRIPTIONS = {
+    'social_demon_peace': 'Заключение союза: +1 к своему кубику.',
+    'social_demon_dominance': 'Демонстрация превосходства: −1 к кубику соперника, кроме иммунных.',
+    'social_demon_diplomacy': 'Переговоры: +1 к кубику против других рас, кроме людей и слаймов.',
+    'social_demon_prejudice': 'Попытка завоевать доверие носителя света: −1 к своему кубику.',
+}
 SOCIAL_KEYWORDS = {"social_demon_peace": ("союз", "мир"), "social_demon_dominance": ("превосход", "власть"), "social_demon_diplomacy": ("переговор", "договор"), "social_demon_prejudice": ("довер", "друж")}
 
 def social_context(player, opponent, selected, total, other, number, immune):

@@ -12,6 +12,10 @@ DODGE_THRESHOLD = 3
 SOCIAL_PASSIVE = "social_beastfolk_passive"
 SOCIAL_BONUS = 1
 
+ACTION_DESCRIPTIONS = {
+    'dodge': 'При броске 4+ полностью уклониться от атаки. КД 2 хода.',
+}
+
 def choices(game, player, duel=False):
     number = game["round_number"] if duel else game["turn"]["number"]
     title = h.skill_title("dodge")
@@ -51,7 +55,9 @@ SOCIAL_ACTIONS = {'social_own_wave': 'social_own_wave'}
 
 SOCIAL_KEYWORDS = {'social_own_wave': ('своя волна', 'отказ', 'не буду', 'не хочу', 'не соглас', 'не стану', 'требован', 'приказ', 'принужден', 'подчин', 'упрям', 'свобод', 'своему', 'протест', 'ослуш', 'возраж')}
 
-SOCIAL_DESCRIPTIONS = {'social_own_wave': '+1 к своему кубику'}
+SOCIAL_DESCRIPTIONS = {
+    'social_own_wave': 'Отказ выполнить требование: +1 к своему кубику.',
+}
 
 # ==================== ИНТЕРФЕЙС МОДУЛЯ ====================
 EFFECT = {'choices': 0, 'start_action': 0, 'duel_support': 0, 'duel_dodge': 0, 'social_modifiers': 0}

@@ -22,6 +22,11 @@ def mercenary_blocks_attack(player, opponent):
     return (h.has_synergy(player, "mercenary") and opponent is not None
             and h.class_property(opponent, "MERCENARY_IMMUNE", False))
 
+ACTION_DESCRIPTIONS = {
+    'mercenary_parry': 'Бросок 3+: прерывает физическую атаку, базовый ответный урон 1 и Уязвимость.',
+    'mercenary_visceral': 'Только по Уязвимости: расходует её, игнорирует 50% защиты.',
+}
+
 def action_key(action, default):
     return {"basic": "mercenary_intuition", "break": "mercenary_parry", "blade": "mercenary_visceral"}.get(action.key, default)
 
@@ -72,7 +77,7 @@ def mitigate(player, target, damage):
 
 def profile_action(player, action, effect, cost):
     if action.key == "basic":
-        return f"{INTUITION_PROTECTION}% / {INTUITION_CRITICAL_PROTECTION}% защиты", ""
+        return f"{INTUITION_PROTECTION}% / {INTUITION_CRITICAL_PROTECTION}% защиты", cost
     return effect, cost
 
 def start_basic(ctx, player, target):
@@ -154,7 +159,13 @@ def snapshot(player, number):
     return {"mercenary_beast": player.get("mercenary_beast", 0)}
 
 SOCIAL_ACTIONS = {key: key for key in ("social_merc_deal", "social_merc_instinct", "social_merc_threat", "social_merc_trust", "social_merc_lie")}
-SOCIAL_DESCRIPTIONS = {"social_merc_deal": "+1 при сделке", "social_merc_instinct": "+1 при распознавании лжи", "social_merc_threat": "+1 при запугивании", "social_merc_trust": "−1 при попытке расположить к себе", "social_merc_lie": "−1 при обмане Ассасина"}
+SOCIAL_DESCRIPTIONS = {
+    'social_merc_deal': 'Заключение сделки: +1 к своему кубику.',
+    'social_merc_instinct': 'Распознавание обмана: +1 к своему кубику.',
+    'social_merc_threat': 'Запугивание: +1 к своему кубику.',
+    'social_merc_trust': 'Попытка расположить к себе: −1 к своему кубику.',
+    'social_merc_lie': 'Попытка обмануть Ассасина: −1 к своему кубику.',
+}
 SOCIAL_KEYWORDS = {"social_merc_deal": ("сделк", "плат", "договор"), "social_merc_instinct": ("лож", "обман"), "social_merc_threat": ("угроз", "запуг"), "social_merc_trust": ("довер", "друж"), "social_merc_lie": ("обман", "лож")}
 
 def social_context(player, opponent, selected, total, other, number, immune):

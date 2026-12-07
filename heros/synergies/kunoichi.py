@@ -196,6 +196,10 @@ ABSORB_TALENT = KEY
 
 STATE_KEYS = ('shadow_clone', 'shadow_clone_ready')
 
+ACTION_DESCRIPTIONS = {
+    'kunoichi_shadow_clone': 'Призвать двойника с 20/40/50 HP при броске 1–2/3–4/5+. Он перехватывает урон.',
+}
+
 def extra_choices(game, player, number, duel=False):
     if not shadow_clone_available(player, number):
         return []

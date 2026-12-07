@@ -21,6 +21,10 @@ TEXTS = {
 
 
 # ==================== БОЕВЫЕ НАВЫКИ ====================
+ACTION_DESCRIPTIONS = {
+    'absorb': 'Поглотить павшего союзника, восстановить HP и получить его талант.',
+}
+
 def choices(game, player, duel=False):
     if h.synergy_property(player, "BLOCKS_ABSORB", False) or player.get("absorbed") or not h.skill_title("absorb"):
         return []
@@ -169,7 +173,9 @@ SOCIAL_ACTIONS = {'social_bubble': 'social_bubble'}
 
 SOCIAL_KEYWORDS = {'social_bubble': ('буль', 'слайм', 'давлен', 'давят', 'угроз', 'шантаж', 'запуг', 'принужд', 'ультиматум', 'вынужд', 'застав', 'настаива', 'страх', 'агресс', 'натиск')}
 
-SOCIAL_DESCRIPTIONS = {'social_bubble': '+1 к своему кубику'}
+SOCIAL_DESCRIPTIONS = {
+    'social_bubble': 'Ответ на давление: +1 к своему кубику.',
+}
 
 # ==================== ИНТЕРФЕЙС МОДУЛЯ ====================
 EFFECT = {'choices': 0, 'start_action': 0, 'duel_support': 0, 'comparison': 0, 'duel_comparison': 0, 'on_player_end': 0, 'exhaustion': 0, 'damage_modifier': 0, 'social_modifiers': 0}

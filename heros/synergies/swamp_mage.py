@@ -36,6 +36,10 @@ def swamp_attack_result(player, opponent, number, report, *, magical, dealt):
 def swamp_boost_damage(player, damage):
     return h.scale(damage, 100 + SWAMP_BOOST.power[0]) if player.get("swamp_boost") else damage
 
+ACTION_DESCRIPTIONS = {
+    'swamp_mage_ray': 'Яд: −2 HP и −2 маны за ход, 3 хода.',
+}
+
 def action_key(action, default):
     return f"swamp_mage_{action.key}" if action.key in ("ray", "heal") else default
 
@@ -70,7 +74,9 @@ def apply_boost(recipient, report):
 # ==================== СОЦИАЛЬНЫЕ НАВЫКИ ====================
 SOCIAL_COOLDOWN = 2
 SOCIAL_ACTIONS = {'social_business': 'social_business'}
-SOCIAL_DESCRIPTIONS = {'social_business': '+1 к своему кубику'}
+SOCIAL_DESCRIPTIONS = {
+    'social_business': 'Обсуждение выгодного дела: +1 к своему кубику.',
+}
 SOCIAL_KEYWORDS = {'social_business': ('к делу', 'дело', 'сделк', 'выгод', 'прибыл', 'торг', 'контракт', 'договор', 'оплат', 'заплач', 'награ', 'вознаграж', 'работ', 'услуг', 'предложен', 'заработ', 'обмен', 'цена')}
 
 def social_modifiers(selected, opponent_race, immune):

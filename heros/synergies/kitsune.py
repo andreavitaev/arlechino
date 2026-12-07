@@ -16,7 +16,7 @@ TEXTS = {
     'kitsune_yin_penalty': '{effect}: урон всех атак следующего хода ×0,5',
     'kitsune_yin_penalty_used': '{effect}: штраф к урону атаки ×0,5',
     'kitsune_zen_balance': '{skill}: абсолютный баланс — усиление урона и защита',
-    'profile_zen_power': '5/30 урона по меткам',
+    'profile_zen_power': 'Базовый урон 5 (Инь) / 30 (Ян)',
 }
 
 
@@ -89,11 +89,17 @@ def kitsune_turn_end(player, number, report, blocked=False):
     if player.get("kitsune_guard_turn", 0) <= number:
         player.pop("kitsune_guard_turn", None)
 
+ACTION_DESCRIPTIONS = {
+    'kitsune_slash': 'При провале даёт Инь; при успехе расходует метки (Инь ×0,5, Ян ×1,5).',
+    'kitsune_break': 'При провале даёт Ян; при успехе расходует метки (Инь ×0,5, Ян ×1,5).',
+    'kitsune_blade': 'Расходует всю ману и метки Инь/Ян; эффект зависит от меток.',
+}
+
 def action_key(action, default):
     return f"kitsune_{action.key}" if action.key != "basic" else default
 
 def actions(player, actions):
-    live = "mana" in player
+    live = "mana" in player and not player.get("_action_catalog")
     ready = not live or (player["mana"] >= 10 and (player.get("kitsune_yin") or player.get("kitsune_yang")))
     return tuple(h.Action("blade", (5, 30, 30), player.get("mana", 1), damage_type="magical") if a.key == "blade" else a
                  for a in actions if a.key != "blade" or ready)
@@ -170,7 +176,9 @@ def incoming_protection(ctx, player, damage, penetration):
 # ==================== СОЦИАЛЬНЫЕ НАВЫКИ ====================
 SOCIAL_COOLDOWN = 2
 SOCIAL_ACTIONS = {'social_kitsune_gaze': 'social_kitsune_gaze'}
-SOCIAL_DESCRIPTIONS = {'social_kitsune_gaze': '+1 к своему кубику'}
+SOCIAL_DESCRIPTIONS = {
+    'social_kitsune_gaze': 'Взгляд в глаза собеседнику: +1 к своему кубику.',
+}
 SOCIAL_KEYWORDS = {'social_kitsune_gaze': ('взгляд', 'глаз', 'зрительн', 'молчани', 'смотр', 'всматрива', 'пристальн', 'без слов', 'выразительн', 'взор')}
 
 def social_modifiers(selected, opponent_race, immune):

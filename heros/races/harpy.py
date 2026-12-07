@@ -66,7 +66,10 @@ SOCIAL_ACTIONS = {'social_direct_short': 'social_directness', 'social_direct_lon
 
 SOCIAL_KEYWORDS = {'social_direct_short': ('кратк', 'коротк', 'лаконич', 'прямо', 'по сути', 'без лишних', 'по существу', 'четко', 'однослов', 'прямолинейн', 'сжато'), 'social_direct_long': ('длинн', 'многослов', 'болтов', 'много слов', 'затяну', 'монолог', 'пространн', 'долго', 'вода', 'лишние слова', 'краснореч', 'прямолинейн')}
 
-SOCIAL_DESCRIPTIONS = {'social_direct_short': '+1 к своему кубику', 'social_direct_long': '−1 к кубику соперника'}
+SOCIAL_DESCRIPTIONS = {
+    'social_direct_short': 'Краткий ответ: +1 к своему кубику; не против иммунных.',
+    'social_direct_long': 'Длинный ответ соперника: −1 к его кубику; не против иммунных.',
+}
 
 # ==================== ИНТЕРФЕЙС МОДУЛЯ ====================
 EFFECT = {'mana_bonus': 0, 'physical_bonus': 0, 'prepare': 0, 'adjust_mana': 0, 'snapshot': 0, 'social_modifiers': 0}

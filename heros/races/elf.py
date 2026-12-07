@@ -16,6 +16,10 @@ SOCIAL_PASSIVE = "social_elf_passive"
 SOCIAL_BONUS = 1
 SOCIAL_PHASE = 1
 
+ACTION_DESCRIPTIONS = {
+    'focus': 'Восстановить до 4 маны вместо атаки.',
+}
+
 def damage_percent(player, magical):
     return MAGIC_PERCENT if magical else PHYSICAL_PERCENT
 
@@ -57,7 +61,10 @@ SOCIAL_ACTIONS = {'social_magic': 'social_magic', 'social_elegance': 'social_ele
 
 SOCIAL_KEYWORDS = {'social_magic': ('магия', 'магическ', 'чар', 'заклин', 'воздейств', 'внуш', 'гипноз', 'очарован', 'волшеб', 'сознани', 'контрол', 'убежден', 'иллюз', 'манипуляц', 'ослаб'), 'social_elegance': ('элегант', 'этикет', 'светск', 'бесед', 'бал', 'комплимент', 'манер', 'изящ', 'аристократ', 'вежлив', 'учтив', 'прием', 'дипломат', 'галант', 'салон')}
 
-SOCIAL_DESCRIPTIONS = {'social_magic': '−1 к кубику соперника', 'social_elegance': '+1 к своему кубику'}
+SOCIAL_DESCRIPTIONS = {
+    'social_magic': '−1 к кубику соперника, кроме эльфов, слаймов и иммунных.',
+    'social_elegance': 'Светская беседа: +1 к кубику, кроме эльфов и иммунных.',
+}
 
 # ==================== ИНТЕРФЕЙС МОДУЛЯ ====================
 EFFECT = {'damage_percent': 0, 'choices': 0, 'start_action': 0, 'on_player_end': 0, 'duel_support': 0, 'social_modifiers': 0}

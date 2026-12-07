@@ -84,7 +84,9 @@ def heal_allies(player, allies, completed_turn):
 # ==================== СОЦИАЛЬНЫЕ НАВЫКИ ====================
 SOCIAL_COOLDOWN = 2
 SOCIAL_ACTIONS = {'social_god_word': 'social_god_word'}
-SOCIAL_DESCRIPTIONS = {'social_god_word': '+1 к своему кубику'}
+SOCIAL_DESCRIPTIONS = {
+    'social_god_word': 'Беседа о вере: +1 к своему кубику.',
+}
 SOCIAL_KEYWORDS = {'social_god_word': ('господ', 'бог', 'вер', 'религи', 'молитв', 'свят', 'догмат', 'благослов', 'храм', 'проповед', 'писани', 'грех', 'покаяни', 'божеств', 'священ')}
 
 def social_modifiers(selected, opponent_race, immune):

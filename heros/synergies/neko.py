@@ -73,7 +73,9 @@ def redirect_report(ctx, player, recipient, target, actual, mana_loss):
 # ==================== СОЦИАЛЬНЫЕ НАВЫКИ ====================
 SOCIAL_COOLDOWN = 2
 SOCIAL_ACTIONS = {'social_milyauta': 'social_milyauta'}
-SOCIAL_DESCRIPTIONS = {'social_milyauta': '−1 к кубику соперника'}
+SOCIAL_DESCRIPTIONS = {
+    'social_milyauta': 'Ответ на отказ в просьбе: −1 к кубику соперника, кроме иммунных.',
+}
 SOCIAL_KEYWORDS = {'social_milyauta': ('миляута', 'милот', 'ня', 'котик', 'кошеч', 'просьб', 'прошу', 'пожалуйста', 'умоля', 'отказ', 'помоги', 'жалост', 'обаяни', 'милый', 'уговор')}
 
 def social_modifiers(selected, opponent_race, immune):

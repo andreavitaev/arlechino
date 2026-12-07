@@ -86,6 +86,13 @@ def dark_tick(target, participants, number, reports):
             marks.pop(key, None)
 
 # ==================== ДЕЙСТВИЯ ====================
+ACTION_DESCRIPTIONS = {
+    'dark_spark': 'Накладывает 1 метку Магии тьмы.',
+    'dark_wave': '1 метка Магии тьмы, при крит. успехе — 2.',
+    'dark_storm': 'Поглощает собственные метки Магии тьмы и их ману.',
+    'dark_mantra': 'Восстановить 1/3/5 маны при броске 1–2/3–4/5+.',
+}
+
 def special_choices(game, player, number, duel=False):
     if h.synergy_property(player, "REPLACES_MANTRA", False) or player.get("regen_block_until", 0) >= number:
         return []
@@ -106,7 +113,12 @@ def special_action(player, game, choice, roll, report, number):
 # ==================== СОЦИАЛЬНЫЕ ПРОВЕРКИ ====================
 SOCIAL_COOLDOWN = 2
 SOCIAL_ACTIONS = {key: key for key in ("social_dark_threat", "social_dark_whisper", "social_dark_knowledge", "social_dark_trust")}
-SOCIAL_DESCRIPTIONS = {"social_dark_threat": "−1 к кубику собеседника", "social_dark_whisper": "+1 к своему кубику", "social_dark_knowledge": "+1 при обсуждении магии", "social_dark_trust": "−1 при попытке завоевать доверие света"}
+SOCIAL_DESCRIPTIONS = {
+    'social_dark_threat': 'Запугивание магией: −1 к кубику собеседника, кроме иммунных.',
+    'social_dark_whisper': 'Манипуляция собеседником: +1 к своему кубику.',
+    'social_dark_knowledge': 'Беседа о магии, ритуалах или проклятиях: +1 к своему кубику.',
+    'social_dark_trust': 'Попытка завоевать доверие носителя света: −1 к своему кубику.',
+}
 SOCIAL_KEYWORDS = {"social_dark_threat": ("угроз", "запуг"), "social_dark_whisper": ("манипул", "убежд"), "social_dark_knowledge": ("маг", "ритуал", "проклят"), "social_dark_trust": ("довер", "друж")}
 
 def social_context(player, opponent, selected, total, other, number, immune):
