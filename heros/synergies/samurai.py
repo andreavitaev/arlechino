@@ -15,7 +15,7 @@ SAMURAI_ONI = h.Action("oni", (3, 6, 8), 8, damage_type="magical", element="shad
 
 # ==================== ИГРОВЫЕ СООБЩЕНИЯ ====================
 TEXTS = {
-    'samurai_debt_bonus': '{effect}: +{damage} к базовому урону',
+    'samurai_debt_bonus': '{effect}: +{damage} к базовому урону | +{incoming} к входящему',
     'samurai_debt_change': '{effect}: {change:+d} ур.',
     'samurai_steel': '{skill}: +1 к кубику, +{damage} урона',
     'samurai_character_debt_gain': '{effect} персонажа: +{level} ур.',
@@ -80,7 +80,13 @@ def card_lines_0(data):
     if data.get("samurai_debt") is not None:
         lines.append(h.life_debt_line(data["samurai_debt"], SAMURAI_DEBT_MAX))
         if data["samurai_debt"]:
-            lines.append(h.game_text('samurai_debt_bonus', effect=h.escape(h.effect_title("life_debt")), damage=DEBT_DAMAGE_PER_MARK * data["samurai_debt"], templates=TEXTS))
+            lines.append(h.game_text(
+                'samurai_debt_bonus',
+                effect=h.escape(h.effect_title("life_debt")),
+                damage=DEBT_DAMAGE_PER_MARK * data["samurai_debt"],
+                incoming=DEBT_INCOMING_PER_MARK * data["samurai_debt"],
+                templates=TEXTS
+            ))
     if change := data.get("samurai_debt_change"):
         lines.append(h.game_text('samurai_debt_change', effect=h.escape(h.effect_title("life_debt")), change=change, templates=TEXTS))
     if loss := data.get("samurai_debt_damage"):
@@ -93,6 +99,7 @@ def card_lines_0(data):
 
 # ==================== ПАССИВНЫЕ СПОСОБНОСТИ ====================
 DEBT_DAMAGE_PER_MARK = 4
+DEBT_INCOMING_PER_MARK = 3
 FULL_DEBT_PERCENT = 150
 MISSING_HP_PERCENT = 50
 STEEL_DAMAGE = 10
@@ -101,6 +108,9 @@ def attack_modifiers(player, opponent):
     debt = samurai_debt(player)
     missing = 100 + MISSING_HP_PERCENT * (player["max_hp"] - player["hp"]) // player["max_hp"]
     return DEBT_DAMAGE_PER_MARK * debt, (missing, FULL_DEBT_PERCENT if debt == SAMURAI_DEBT_MAX else 100), STEEL_DAMAGE if player["hp"] == 1 else 0
+
+def incoming_damage_bonus(player):
+    return DEBT_INCOMING_PER_MARK * samurai_debt(player)
 
 def after_heal(player):
     if samurai_debt(player):
@@ -140,6 +150,7 @@ EFFECT = {
     'actions': 0,
     'card_lines_0': 210,
     'attack_modifiers': 0,
+    'incoming_damage_bonus': 0,
     'after_heal': 0,
     'snapshot': 0,
     'prepare': 0,

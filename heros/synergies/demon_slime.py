@@ -7,8 +7,9 @@ CATEGORY = "synergies"
 RACE = "slime"
 CLASS = "dark_mage"
 EMOJI = "🩵"
-# Укажи здесь Telegram user_id второго разрешённого игрока. None — только владелец.
+# Telegram ID двух разрешённых игроков помимо владельца. None — свободное место.
 ALLOWED_USER_ID = 1980056841
+ALLOWED_USER_ID_2 = 6634499754
 LEGACY_DEFAULT = False
 FIXED_MANA = 80
 REPLACES_MANTRA = True
@@ -16,7 +17,8 @@ RAMIRIS_COOLDOWN = 3
 STATE_KEYS = ("demon_analysis", "demon_knowledge", "demon_absorption", "demon_raphael", "demon_beelzebub", "demon_suspended", "demon_cleanse_turn", "demon_overflow_turn", "demon_grief_turn", "demon_known_dead", "demon_ramiris_ready")
 
 def available(user_id, *, selected=None):
-    return user_id is not None and (user_id == h.OWNER_ID or user_id == ALLOWED_USER_ID)
+    return user_id is not None and any(value is not None and str(user_id) == str(value)
+                                       for value in (h.OWNER_ID, ALLOWED_USER_ID, ALLOWED_USER_ID_2))
 
 def active(player, key):
     return bool(player.get("demon_" + key) and not player.get("demon_suspended")

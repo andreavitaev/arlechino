@@ -1,4 +1,5 @@
 import os
+import io
 import ast
 import json
 import random
@@ -54,6 +55,373 @@ def load_config():
 BOT_TOKEN, OWNER_ID = load_config()
 
 ROOT_DIR = Path(__file__).resolve().parent
+
+# ==================== КОНТРОЛЬ МОДУЛЕЙ И ТЕХНИЧЕСКИЙ РЕМОНТ ====================
+# Основной процесс не загружает игровые модули и не держит игровые объекты.
+# Рабочий процесс можно заменить, сохранив зафиксированные SQLite-сессии.
+RUNTIME_DB = ROOT_DIR / "runtime_state.sqlite3"
+RUNTIME_WORKER = "--runtime-worker" in sys.argv
+RUNTIME_REQUIRED = {
+    "heros/heros.py", "heros/profiles.py", "heros/duels.py",
+    "characters/arlekhino/arlekhino.py", "heros/db/descriptions.txt",
+    "heros/db/media.py", "characters/arlekhino/data/text/person.txt",
+}
+MAINTENANCE_TEXT = (
+    "Функции бота временно ограничены из-за непредвиденной ошибки. "
+    "Игровые процессы приостановлены до окончания технического ремонта."
+)
+RESUME_TEXT = "Технический ремонт завершён. Игровые процессы восстановлены."
+
+
+def runtime_db():
+    return sqlite3.connect(RUNTIME_DB, timeout=15)
+
+
+def init_runtime_storage():
+    with closing(runtime_db()) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS runtime_control (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS runtime_modules (path TEXT PRIMARY KEY, digest TEXT, status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '')")
+        db.execute("CREATE TABLE IF NOT EXISTS runtime_snapshots (source TEXT NOT NULL, game_id TEXT NOT NULL, payload TEXT NOT NULL, saved_at REAL NOT NULL, PRIMARY KEY(source, game_id))")
+        db.execute("CREATE TABLE IF NOT EXISTS runtime_chats (chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, notified INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat_id,thread_id))")
+
+
+def runtime_get(key, default=""):
+    with closing(runtime_db()) as db:
+        row = db.execute("SELECT value FROM runtime_control WHERE key=?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def runtime_set(**values):
+    with closing(runtime_db()) as db, db:
+        db.executemany("INSERT INTO runtime_control(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                       [(key, str(value)) for key, value in values.items()])
+
+
+def runtime_files():
+    paths = {path.relative_to(ROOT_DIR).as_posix(): path for folder in ("heros", "characters")
+             for path in (ROOT_DIR / folder).rglob("*") if path.is_file()
+             and path.suffix in (".py", ".txt") and "__pycache__" not in path.parts}
+    for name in ("main.py", "config.py", "requirements.txt", "start.txt"):
+        if (path := ROOT_DIR / name).is_file():
+            paths[name] = path
+    return paths
+
+
+def runtime_signature():
+    result = {}
+    for name, path in runtime_files().items():
+        try:
+            result[name] = blake2s(path.read_bytes()).hexdigest()
+        except OSError:
+            result[name] = "unreadable"
+    return result
+
+
+def validate_runtime_text(text):
+    """Проверяет поддерживаемые Telegram HTML-теги и их закрытие."""
+    from html.parser import HTMLParser
+    class CatalogHTML(HTMLParser):
+        allowed = {"b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "span", "tg-spoiler", "a", "tg-emoji", "code", "pre", "blockquote"}
+        def __init__(self):
+            super().__init__(convert_charrefs=False)
+            self.stack = []
+        def handle_starttag(self, tag, attrs):
+            if tag not in self.allowed:
+                raise ValueError(f"Неподдерживаемый HTML-тег <{tag}>, строка {self.getpos()[0]}")
+            self.stack.append(tag)
+        def handle_endtag(self, tag):
+            if not self.stack or self.stack.pop() != tag:
+                raise ValueError(f"Неверное закрытие HTML-тега </{tag}>, строка {self.getpos()[0]}")
+    parser = CatalogHTML()
+    parser.feed(text)
+    parser.close()
+    if parser.stack:
+        raise ValueError(f"Незакрытый HTML-тег <{parser.stack[-1]}>")
+
+
+def runtime_mark(path, status, detail="", digest=None):
+    with closing(runtime_db()) as db, db:
+        db.execute("INSERT INTO runtime_modules(path,digest,status,detail) VALUES (?,?,?,?) "
+                   "ON CONFLICT(path) DO UPDATE SET digest=COALESCE(excluded.digest,runtime_modules.digest),status=excluded.status,detail=excluded.detail",
+                   (path, digest, status, str(detail).replace(BOT_TOKEN, "[BOT_TOKEN]")[:400]))
+
+
+def runtime_preflight():
+    """Проверка исходников без запуска Telegram-обработчиков."""
+    paths = runtime_files()
+    with closing(runtime_db()) as db:
+        known = {row[0] for row in db.execute("SELECT path FROM runtime_modules")}
+    errors = []
+    for name in sorted(known | RUNTIME_REQUIRED | paths.keys()):
+        if name not in paths:
+            runtime_mark(name, "missing", "Файл отсутствует")
+            if name in RUNTIME_REQUIRED:
+                errors.append(name)
+            continue
+        try:
+            source = paths[name].read_bytes()
+            digest = blake2s(source).hexdigest()
+            if name.endswith(".py"):
+                compile(source, name, "exec")
+            elif name != "requirements.txt":
+                validate_runtime_text(source.decode("utf-8-sig"))
+            runtime_mark(name, "checked", digest=digest)
+        except (OSError, SyntaxError, UnicodeError, ValueError) as error:
+            runtime_mark(name, "disabled", f"{type(error).__name__}: {error}")
+            errors.append(name)
+    return errors
+
+
+def runtime_verify_loaded(heros, profiles, duels, characters, channel_modules):
+    """Не считаем старую сохранённую версию успешно загруженным хотфиксом."""
+    from hashlib import sha256
+    from types import ModuleType
+    errors = []
+    for name, path in sorted(runtime_files().items()):
+        if not name.endswith(".py") or name in ("main.py", "config.py"):
+            continue
+        parts = Path(name).with_suffix("").parts
+        module_name = ".".join(parts)
+        if len(parts) == 3 and parts[0] == "heros" and parts[1] in ("races", "classes", "synergies"):
+            identity = "/".join(parts[1:])
+            module = getattr(heros, "_module_current", {}).get(identity)
+            valid = module is not None and getattr(module, "__hero_digest__", "") == sha256(path.read_bytes()).hexdigest()
+        elif module_name == "heros.heros":
+            valid = heros is not None
+        elif module_name == "heros.profiles":
+            valid = profiles is not None
+        elif module_name == "heros.duels":
+            valid = duels is not None
+        elif len(parts) == 3 and parts[0] == "characters" and parts[1] == parts[2]:
+            valid = parts[1] in characters
+        elif len(parts) == 3 and parts[0] == "characters" and parts[2] == "channel_mod":
+            valid = parts[1] in channel_modules
+        else:
+            module = sys.modules.get(module_name)
+            valid = isinstance(module, ModuleType)
+            # Для игровых ресурсов загрузчик фиксирует контрольную сумму даже при ошибке;
+            # в новом процессе отсутствует прежняя версия, поэтому None означает отказ.
+        runtime_mark(name, "active" if valid else "disabled", "" if valid else "Не загружен или не прошёл проверку")
+        if not valid:
+            errors.append(name)
+    if errors:
+        raise RuntimeError("Не подключены модули: " + ", ".join(errors))
+    for name in runtime_files():
+        if name.endswith(".txt") or name in ("main.py", "config.py"):
+            runtime_mark(name, "active" if name not in ("requirements.txt", "config.py") else "checked")
+
+
+def runtime_report():
+    labels = {"active": "работает", "checked": "проверен, не запущен", "disabled": "отключён", "missing": "нет файла", "paused": "приостановлен"}
+    with closing(runtime_db()) as db:
+        rows = db.execute("SELECT path,status,detail FROM runtime_modules ORDER BY path").fetchall()
+    lines = ["Состояние модулей: " + ("технический ремонт" if runtime_get("maintenance") == "1" else runtime_get("phase", "загрузка"))]
+    for path, status, detail in rows:
+        lines.append(f"{path} — {labels.get(status, status)}" + (f" ({detail})" if detail else ""))
+    return "\n".join(lines)
+
+
+def runtime_send_log(bot, text, *, is_error=False):
+    if len(text.encode("utf-16-le")) // 2 > 3000 or "Traceback (most recent call last):" in text:
+        with io.BytesIO(text.encode("utf-8")) as document:
+            document.name = f'{"error" if is_error else "log"}_{datetime.now():%Y%m%d_%H%M%S_%f}.txt'
+            bot.send_document(OWNER_ID, document, caption="Журнал ошибок" if is_error else "Служебный журнал",
+                              parse_mode=None, disable_notification=True)
+    else:
+        bot.send_message(OWNER_ID, f'<pre><code class="language-console">{escape(text)}</code></pre>',
+                         parse_mode="HTML", disable_notification=True)
+
+
+def runtime_sessions():
+    """Читает только зафиксированные сессии; не изменяет игровые базы."""
+    paths = [ROOT_DIR / "heros" / "db" / "heros.sqlite3"]
+    paths.extend((ROOT_DIR / "characters").glob("*/data/db/*.sqlite3"))
+    sessions = []
+    for path in paths:
+        if not path.is_file():
+            continue
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=15)) as db:
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for table in ("active_session", "active_duels"):
+                if table not in tables:
+                    continue
+                for payload, in db.execute(f"SELECT payload FROM {table}"):
+                    game = json.loads(payload)
+                    if not isinstance(game, dict) or not game.get("id") or not isinstance(game.get("chat_id"), int):
+                        raise ValueError(f"Некорректный снимок {path.name}/{table}")
+                    sessions.append((path.relative_to(ROOT_DIR).as_posix(), game["id"], payload, game))
+    return sessions
+
+
+def runtime_checkpoint():
+    sessions = runtime_sessions()
+    maintenance = runtime_get("maintenance") == "1"
+    with closing(runtime_db()) as db, db:
+        if maintenance and db.execute("SELECT 1 FROM runtime_snapshots LIMIT 1").fetchone():
+            return sessions  # Не затираем снимок неудачными попытками восстановления.
+        db.execute("DELETE FROM runtime_snapshots")
+        db.executemany("INSERT INTO runtime_snapshots VALUES (?,?,?,?)", [(source, gid, payload, time.time()) for source, gid, payload, _ in sessions])
+        if not maintenance:
+            db.execute("DELETE FROM runtime_chats")
+        db.executemany("INSERT OR IGNORE INTO runtime_chats(chat_id,thread_id) VALUES (?,?)",
+                       [(game["chat_id"], game.get("thread_id") or 0) for _, _, _, game in sessions])
+    return sessions
+
+
+def runtime_chat_notices(bot, *, resume=False):
+    with closing(runtime_db()) as db:
+        rows = db.execute("SELECT chat_id,thread_id FROM runtime_chats WHERE notified=?", (1 if resume else 0,)).fetchall()
+    for chat_id, thread_id in rows:
+        try:
+            bot.send_message(chat_id, RESUME_TEXT if resume else MAINTENANCE_TEXT,
+                             message_thread_id=thread_id or None)
+        except (ApiException, RequestException):
+            continue  # Повтор при следующей проверке, когда Telegram доступен.
+        with closing(runtime_db()) as db, db:
+            db.execute("UPDATE runtime_chats SET notified=? WHERE chat_id=? AND thread_id=?", (2 if resume else 1, chat_id, thread_id))
+
+
+def runtime_fault(error):
+    if not RUNTIME_WORKER:
+        return
+    if isinstance(error, (RequestException, ConnectionError, TimeoutError)) or (isinstance(error, ApiException) and "can't parse entities" not in str(error).lower()):
+        return
+    try:
+        reason = f"{type(error).__name__}: {error}".replace(BOT_TOKEN, "[BOT_TOKEN]")
+        runtime_set(fault=reason)
+        for frame in reversed(traceback.extract_tb(error.__traceback__)):
+            try:
+                relative = Path(frame.filename).resolve().relative_to(ROOT_DIR).as_posix()
+            except ValueError:
+                continue
+            if relative.startswith(("heros/", "characters/")):
+                runtime_mark(relative, "disabled", reason)
+                if re.fullmatch(r"heros/(races|classes|synergies)/[a-z][a-z0-9_]*\.py", relative):
+                    runtime_set(repair_module=relative.removeprefix("heros/").removesuffix(".py"))
+                break
+    except sqlite3.Error:
+        pass
+
+
+class RuntimeExceptionHandler:
+    def handle(self, exception):
+        runtime_fault(exception)
+        return False  # Оставляем штатную запись TeleBot в журнале.
+
+
+def runtime_supervisor():
+    """Горячая замена рабочего процесса без перезапуска контейнера.
+    Во время ошибки только служебные команды обслуживаются главным процессом.
+    """
+    import subprocess
+    init_runtime_storage()
+    service = telebot.TeleBot(BOT_TOKEN, parse_mode=None, threaded=False)
+    worker = None
+    previous = None
+    pending = None
+    offset = None
+    retry_at = 0.0
+    runtime_set(phase="checking", stop="0", fault="", supervisor_pid=os.getpid())
+
+    def stop_worker():
+        nonlocal worker
+        if worker is None:
+            return
+        if worker.poll() is None:
+            runtime_set(stop="1")
+            try:
+                worker.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                worker.terminate()
+                try:
+                    worker.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    worker.kill()
+                    worker.wait()
+        worker = None
+
+    def pause(reason):
+        if runtime_get("maintenance") != "1":
+            try:
+                runtime_checkpoint()
+            except (sqlite3.Error, OSError, ValueError) as error:
+                print(f"Ошибка контрольного снимка: {error}", file=_ORIGINAL_STDOUT)
+            runtime_set(maintenance="1", phase="paused", fault=reason)
+            try:
+                runtime_send_log(service, (runtime_get("fault_trace") or str(reason)).replace(BOT_TOKEN, "[BOT_TOKEN]"), is_error=True)
+            except (ApiException, RequestException):
+                _backup_notification(reason, True)
+        with closing(runtime_db()) as db, db:
+            db.execute("UPDATE runtime_modules SET status='paused' WHERE status='active'")
+        runtime_chat_notices(service)
+
+    try:
+        while True:
+            current = runtime_signature()
+            phase, fault = runtime_get("phase"), runtime_get("fault")
+            if worker is not None and (worker.poll() is not None or fault or current != previous):
+                changed = current != previous
+                stop_worker()
+                try:
+                    runtime_checkpoint()
+                except (sqlite3.Error, OSError, ValueError) as error:
+                    pause(f"Не удалось сохранить контрольный снимок: {error}")
+                    previous = current
+                    time.sleep(2)
+                    continue
+                if fault and phase != "network_wait":
+                    pause(fault)
+                if phase == "network_wait":
+                    retry_at = time.monotonic() + 10
+                    pending = current
+                elif changed:
+                    pending = current
+                elif not fault:
+                    pause("Рабочий процесс неожиданно остановлен.")
+                previous = current
+            if worker is None and (previous is None or current != previous or (pending == current and time.monotonic() >= retry_at)):
+                previous, pending = current, None
+                errors = runtime_preflight()
+                if errors:
+                    pause("Отключены модули: " + ", ".join(errors))
+                else:
+                    runtime_set(phase="starting", stop="0", fault="", fault_trace="")
+                    worker = subprocess.Popen([sys.executable, str(ROOT_DIR / "main.py"), "--runtime-worker"], cwd=ROOT_DIR)
+            if worker is not None and runtime_get("phase") == "ready" and runtime_get("maintenance") == "1":
+                runtime_chat_notices(service, resume=True)
+                runtime_set(maintenance="0", repair_module="")
+            if worker is None and runtime_get("maintenance") == "1":
+                runtime_chat_notices(service)
+                # Только служебные ответы. Игровые сообщения, отправленные при ремонте, не применяются.
+                try:
+                    updates = service.get_updates(offset=offset, timeout=2, long_polling_timeout=1,
+                                                  allowed_updates=["message", "callback_query", "inline_query"])
+                    for update in updates:
+                        offset = update.update_id + 1
+                        message = getattr(update, "message", None)
+                        call = getattr(update, "callback_query", None)
+                        query = getattr(update, "inline_query", None)
+                        if message and message.from_user and message.from_user.id == OWNER_ID and (message.text or "").split(" ", 1)[0].split("@", 1)[0] == "/modules":
+                            runtime_send_log(service, runtime_report())
+                        elif message and (message.text or "").split(" ", 1)[0].split("@", 1)[0] in ("/start", "/help", "/fight", "/check", "/duel", "/hp", "/me", "/rasa", "/class", "/effects", "/about", "/stat"):
+                            service.send_message(message.chat.id, MAINTENANCE_TEXT, message_thread_id=getattr(message, "message_thread_id", None))
+                        elif call:
+                            service.answer_callback_query(call.id, "Технический ремонт. Действия приостановлены.", show_alert=True)
+                        elif query:
+                            service.answer_inline_query(query.id, [], cache_time=0, is_personal=True)
+                except (ApiException, RequestException):
+                    pass
+            elif worker is not None and runtime_get("phase") == "ready":
+                # Досылаем уведомление о восстановлении, если сеть была недоступна.
+                runtime_chat_notices(service, resume=True)
+            time.sleep(2)
+    finally:
+        stop_worker()
+        try:
+            runtime_checkpoint()
+        except (sqlite3.Error, OSError, ValueError):
+            pass
+
 
 # ===== ЗАГРУЗКА И HOT RELOAD МОДУЛЕЙ =====
 _HOT_RELOAD_STAMPS = {}
@@ -205,27 +573,7 @@ def _owner_sender(bot):
         is_error, text = _OWNER_QUEUE.get()
 
         try:
-            # Лимит Telegram применяется к тексту после разбора HTML.
-            # Считаем UTF-16, чтобы эмодзи не приводили к превышению лимита.
-            remaining = text
-            while remaining:
-                end = min(len(remaining), 3800)
-                while len(remaining[:end].encode("utf-16-le")) // 2 > 3800:
-                    end = (end + 1900) // 2
-
-                # При длинном логе по возможности сохраняем целые строки.
-                if end < len(remaining):
-                    newline = remaining.rfind("\n", 0, end)
-                    if newline >= end // 2:
-                        end = newline + 1
-
-                chunk, remaining = remaining[:end], remaining[end:]
-                bot.send_message(
-                    OWNER_ID,
-                    f'<pre><code class="language-console">{escape(chunk)}</code></pre>',
-                    parse_mode="HTML",
-                    disable_notification=True
-                )
+            runtime_send_log(bot, text, is_error=is_error)
 
         except Exception:
             _backup_notification(text, is_error)
@@ -249,52 +597,64 @@ class _OwnerLogHandler(logging.Handler):
             pass
 
 class _OwnerStream:
-    """Перехватывает обычные print() и стандартный вывод."""
+    """Собирает многострочный print и traceback, не рассылая строки отдельно."""
     encoding = "utf-8"
 
     def __init__(self, error=False):
         self.error = error
         self.buffers = {}
+        self.timers = {}
         self.lock = threading.Lock()
+
+    def _publish(self, text, current_error=None):
+        if not text.strip():
+            return
+        is_error = self.error or any(marker in text.casefold() for marker in
+                                     ("ошиб", "не удалось", "error", "exception", "traceback", "⚠"))
+        if is_error and current_error is not None:
+            if isinstance(current_error, ApiTelegramException) and "can't parse entities" in str(current_error).lower():
+                runtime_fault(current_error)
+            if not isinstance(current_error, (RequestException, ApiException)) and "Traceback (most recent call last):" not in text:
+                text += "\n\n" + "".join(traceback.format_exception(current_error))
+        owner_notice(text, is_error)
 
     def write(self, text):
         if not text:
             return 0
-
         tid = threading.get_ident()
-
+        current_error = sys.exc_info()[1]
         with self.lock:
             combined = self.buffers.get(tid, "") + str(text)
-            lines = combined.split("\n")
-            self.buffers[tid] = lines.pop()[-40000:]
-
-        for line in lines:
-            if not line.strip():
-                continue
-
-            is_error = self.error or any(
-                marker in line.casefold()
-                for marker in (
-                    "ошиб", "не удалось", "error",
-                    "exception", "traceback", "⚠"
-                )
-            )
-
-            if is_error and sys.exc_info()[0] is not None:
-                line += "\n\n" + traceback.format_exc()
-
-            owner_notice(line, is_error)
-
+            self.buffers[tid] = combined
+            if self.error or "Traceback (most recent call last):" in combined:
+                # stderr и traceback.print_exc() часто поступают множеством write().
+                if timer := self.timers.pop(tid, None):
+                    timer.cancel()
+                def deliver():
+                    with self.lock:
+                        if self.timers.get(tid) is not timer:
+                            return
+                        self.timers.pop(tid, None)
+                        value = self.buffers.pop(tid, "")
+                    self._publish(value, current_error)
+                timer = threading.Timer(0.3, deliver)
+                timer.daemon = True
+                self.timers[tid] = timer
+                timer.start()
+                return len(text)
+            if not combined.endswith("\n"):
+                return len(text)
+            self.buffers.pop(tid, None)
+        self._publish(combined, current_error)
         return len(text)
 
     def flush(self):
         tid = threading.get_ident()
-
         with self.lock:
-            line = self.buffers.pop(tid, "")
-
-        if line.strip():
-            owner_notice(line, self.error)
+            if timer := self.timers.pop(tid, None):
+                timer.cancel()
+            text = self.buffers.pop(tid, "")
+        self._publish(text, sys.exc_info()[1])
 
     def isatty(self):
         return False
@@ -321,6 +681,7 @@ def setup_owner_notifications(bot):
     sys.stderr = _OwnerStream(error=True)
 
     def _uncaught(exc_type, exc_value, exc_tb):
+        runtime_fault(exc_value)
         owner_notice(
             "".join(traceback.format_exception(
                 exc_type, exc_value, exc_tb
@@ -647,6 +1008,16 @@ def premium_telegram_method(bot, method, field, channel_ids):
     parameters = signature(method)
     entities_field = "entities" if field == "text" else "caption_entities"
 
+    def invoke(*args, **kwargs):
+        attempts = 3 if method.__name__.startswith("edit_message_") else 1
+        for attempt in range(attempts):
+            try:
+                return method(*args, **kwargs)
+            except RequestException:
+                if attempt + 1 == attempts:
+                    raise
+                time.sleep(0.5 * (attempt + 1))
+
     @wraps(method)
     def send(*args, **kwargs):
         bound = parameters.bind(*args, **kwargs)
@@ -670,12 +1041,12 @@ def premium_telegram_method(bot, method, field, channel_ids):
         if converted == plain and keyboard is markup:
             if plain != text:
                 values[field] = plain
-            return method(*bound.args, **bound.kwargs)
+            return invoke(*bound.args, **bound.kwargs)
         if not premium_emoji_enabled(bot, channel_ids):
             premium_warning("Не подтверждён доступ владельца к premium-эмодзи")
             if plain != text:
                 values[field] = plain
-            return method(*bound.args, **bound.kwargs)
+            return invoke(*bound.args, **bound.kwargs)
 
         stickers = premium_emoji_stickers(bot)
         converted = premiumize_html_text(text, stickers) if is_html else text
@@ -688,7 +1059,7 @@ def premium_telegram_method(bot, method, field, channel_ids):
             values["reply_markup"] = keyboard
 
         try:
-            result = method(*bound.args, **bound.kwargs)
+            result = invoke(*bound.args, **bound.kwargs)
         except ApiTelegramException as error:
             if error.error_code != 400 or "message is not modified" in error.description.lower():
                 raise
@@ -699,7 +1070,7 @@ def premium_telegram_method(bot, method, field, channel_ids):
             if keyboard_changed and text_changed:
                 values["reply_markup"] = markup
                 try:
-                    return method(*bound.args, **bound.kwargs)
+                    return invoke(*bound.args, **bound.kwargs)
                 except ApiTelegramException as retry_error:
                     if retry_error.error_code != 400 or "message is not modified" in retry_error.description.lower():
                         raise
@@ -708,7 +1079,7 @@ def premium_telegram_method(bot, method, field, channel_ids):
                     values[field] = plain
                     values["reply_markup"] = keyboard
                     try:
-                        return method(*bound.args, **bound.kwargs)
+                        return invoke(*bound.args, **bound.kwargs)
                     except ApiTelegramException as retry_error:
                         if retry_error.error_code != 400 or "message is not modified" in retry_error.description.lower():
                             raise
@@ -716,7 +1087,7 @@ def premium_telegram_method(bot, method, field, channel_ids):
                 values[field] = plain
             if keyboard_changed:
                 values["reply_markup"] = markup
-            return method(*bound.args, **bound.kwargs)
+            return invoke(*bound.args, **bound.kwargs)
         # Telegram иногда принимает запрос, но удаляет custom_emoji из результата.
         if text_changed and result is not True and result is not None:
             entities = getattr(result, entities_field, None)
@@ -1243,7 +1614,8 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
         if chat_id == OWNER_ID:
             text += (
                 "\n\n<b>Для владельца</b>\n"
-                "/file_id — показать ID файла. Отправь команду ответом на медиа."
+                "/file_id — показать ID файла. Отправь команду ответом на медиа.\n"
+                "/modules — состояние всех модулей и текстовых ресурсов."
             )
 
         ui.send_or_edit(chat_id, text, message_id=message_id)
@@ -1631,6 +2003,11 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
                 message_thread_id=thread_id
             )
 
+    def command_modules(message):
+        if message.from_user and message.from_user.id == OWNER_ID:
+            owner_notice(runtime_report())
+
+    bot.message_handler(commands=['modules'])(command_modules)
     bot.message_handler(commands=['start'])(command_start)
     bot.message_handler(commands=['help'])(command_help)
     bot.message_handler(commands=['file_id'])(command_file_id)
@@ -1834,7 +2211,7 @@ def register_character_events(bot, characters, game_characters, session_lock, re
 
 # ==================== ЗАПУСК БОТА ====================
 def main():
-    bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
+    bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML", exception_handler=RuntimeExceptionHandler())
     setup_owner_notifications(bot)
 
     me = bot.get_me()
@@ -1879,6 +2256,8 @@ def main():
         try:
             profiles.init_storage(legacy_db_path=legacy_db)
             heros.init_hero_modules(notice=owner_notice)
+            if RUNTIME_WORKER and runtime_get("maintenance") == "1":
+                heros._repair_module = runtime_get("repair_module")
         except (sqlite3.Error, OSError) as error:
             print(f"Ошибка подключения базы героев: {error}")
             profiles = None
@@ -1941,6 +2320,7 @@ def main():
             if heros is not None:
                 catalog_paths.append(heros.DESCRIPTIONS_PATH)
 
+            catalog_paths.extend(path for path in runtime_files().values() if path.suffix == ".txt" and path.name != "requirements.txt")
             changed = refresh_modules(names)
             changed |= ui.refresh_catalogs(catalog_paths)
 
@@ -1994,6 +2374,24 @@ def main():
             except (sqlite3.Error, OSError, ValueError) as error:
                 print(f"Ошибка подключения базы дуэлей: {error}")
 
+    if RUNTIME_WORKER:
+        runtime_verify_loaded(heros, profiles, duels, game_characters, channel_modules)
+        restored = {module.GAME_SESSION["id"] for module in game_characters.values() if module.GAME_SESSION}
+        if duels:
+            restored.update(duels.GAME_SESSIONS)
+        expected = {gid for _, gid, _, _ in runtime_sessions()}
+        if restored != expected:
+            raise RuntimeError("Не все сохранённые игры восстановлены; игровые процессы приостановлены.")
+        games = [module.GAME_SESSION for module in game_characters.values() if module.GAME_SESSION]
+        if duels:
+            games.extend(duels.GAME_SESSIONS.values())
+        if any(not heros.game_modules_ready(game) for game in games):
+            raise RuntimeError("Недоступна закреплённая версия игрового модуля.")
+        for game in games:
+            for identity in game.get(heros.MODULE_MANIFEST, {}):
+                if not (ROOT_DIR / "heros" / (identity + ".py")).is_file():
+                    raise RuntimeError(f"Отсутствует модуль активной игры: {identity}.py")
+
     register_common_commands(
         bot, ui, read_start=read_start, characters=characters,
         heroes_enabled=heroes_enabled, game_characters=game_characters,
@@ -2016,6 +2414,18 @@ def main():
 
     if heroes_enabled:
         heros.start_hero_module_watcher()
+    if RUNTIME_WORKER:
+        def watch_repair():
+            supervisor_pid = int(runtime_get("supervisor_pid", "0"))
+            while True:
+                if (runtime_get("stop") == "1" or runtime_get("fault")
+                        or supervisor_pid and os.getppid() != supervisor_pid):
+                    bot.stop_polling()
+                    return
+                time.sleep(1)
+        threading.Thread(target=watch_repair, name="RuntimeControl", daemon=True).start()
+        runtime_set(phase="ready")
+        owner_notice(runtime_report())
     try:
         bot.infinity_polling(
             skip_pending=True,
@@ -2027,6 +2437,26 @@ def main():
     finally:
         if heroes_enabled:
             heros.stop_hero_module_watcher()
+        if RUNTIME_WORKER:
+            bot.stop_bot()
+            with session_lock:
+                runtime_set(phase="stopped")
 
 if __name__ == "__main__":
-    main()
+    if RUNTIME_WORKER:
+        try:
+            main()
+        except (RequestException, ApiException) as error:
+            if isinstance(error, RequestException) or getattr(error, "error_code", 0) in (429, 500, 502, 503, 504):
+                runtime_set(phase="network_wait", fault="")
+            else:
+                runtime_set(phase="failed", fault=f"{type(error).__name__}: {error}".replace(BOT_TOKEN, "[BOT_TOKEN]"))
+            raise
+        except (Exception, SystemExit) as error:
+            runtime_fault(error)
+            runtime_set(phase="failed", fault=f"{type(error).__name__}: {error}".replace(BOT_TOKEN, "[BOT_TOKEN]"))
+            runtime_set(fault_trace=traceback.format_exc().replace(BOT_TOKEN, "[BOT_TOKEN]"))
+            _backup_notification(runtime_get("fault_trace"), True)
+            raise
+    else:
+        runtime_supervisor()

@@ -53,7 +53,6 @@ DEFAULT_CLASS = "none"
 
 PHASE_HP = {1: 50, 2: 75}
 
-
 @dataclass(frozen=True)
 class Action:
     key: str
@@ -101,15 +100,13 @@ _module_sessions = {}
 _module_cache = WeakValueDictionary()
 _module_initialized = False
 _module_notice = print
-
+_repair_module = ""  # Устанавливает главный процесс только при восстановлении после сбоя.
 
 def _module_db():
     return sqlite3.connect(MODULE_DB_PATH, timeout=15)
 
-
 def _module_identity(category, key):
     return f"{category}/{key}"
-
 
 def _valid_module_action(action):
     return (isinstance(action, Action) and isinstance(action.key, str)
@@ -125,7 +122,6 @@ def _valid_module_action(action):
                 isinstance(action.natural_roll_power, tuple) and len(action.natural_roll_power) == 2
                 and all(type(n) is int and n >= 0 for n in action.natural_roll_power))))
 
-
 def _validate_module_parameters(module, previous=None):
     """Проверка числовых соглашений и типов уже существующих настроек.
 
@@ -136,6 +132,11 @@ def _validate_module_parameters(module, previous=None):
         if not name.isupper():
             continue
         old = getattr(previous, name, None)
+        if name in ("ALLOWED_USER_ID", "ALLOWED_USER_ID_2"):
+            if value is not None and (type(value) not in (int, str) or not str(value).isascii()
+                                      or not str(value).isdecimal() or int(value) <= 0):
+                raise ValueError(f"Некорректный Telegram ID: {name}")
+            continue
         if isinstance(value, Action) or isinstance(old, Action):
             if not _valid_module_action(value):
                 raise ValueError(f"Некорректный навык {name}")
@@ -155,7 +156,6 @@ def _validate_module_parameters(module, previous=None):
     if rates is not None and (not isinstance(rates, (tuple, list)) or not rates
                               or any(type(n) is not int or n < 0 for n in rates)):
         raise ValueError("Некорректный LIGHT_RATES")
-
 
 def _validate_module_texts(tree, templates):
     """Сверяет поля шаблона с аргументами явных вызовов game_text в модуле."""
@@ -197,7 +197,6 @@ def _validate_module_texts(tree, templates):
             unknown = fields[key] - {k.arg for k in call.keywords if k.arg not in ("templates", "social")}
             if unknown:
                 raise ValueError(f"Неизвестные поля TEXTS/{key}: {', '.join(sorted(unknown))}")
-
 
 def _read_module_version(category, key, digest, source):
     """Создаёт отдельный объект, не изменяя globals старой версии.
@@ -313,7 +312,6 @@ def _read_module_version(category, key, digest, source):
     finally:
         sys.modules.pop(name, None)
 
-
 def _stored_module(db, identity, digest):
     category, key = identity.split("/", 1)
     cached = _module_cache.get((identity, digest))
@@ -324,7 +322,6 @@ def _stored_module(db, identity, digest):
     if not row:
         raise ValueError(f"Нет сохранённой версии {identity} ({digest[:12]})")
     return _read_module_version(category, key, digest, row[0])
-
 
 def refresh_hero_modules(*, startup=False):
     """Сканирует только индивидуальные папки. Публикация набора атомарна."""
@@ -417,7 +414,6 @@ def refresh_hero_modules(*, startup=False):
             print(f"[HEROS] {message}")
         return changed
 
-
 def init_hero_modules(*, notice=print):
     """Создаёт служебные таблицы, не изменяя анкеты и существующие сессии."""
     global _module_initialized, _module_current, _module_notice
@@ -448,7 +444,6 @@ def init_hero_modules(*, notice=print):
         _module_initialized = True
         refresh_hero_modules(startup=True)
 
-
 def start_hero_module_watcher():
     global _module_thread
     with _module_lock:
@@ -466,12 +461,10 @@ def start_hero_module_watcher():
         _module_thread = Thread(target=watch, name="hero-modules", daemon=True)
         _module_thread.start()
 
-
 def stop_hero_module_watcher():
     _module_stop.set()
     if _module_thread is not None:
         _module_thread.join(timeout=5)
-
 
 def pin_game_modules(game, *, restoring=False):
     """Фиксирует полный набор для игры (включая возможных поздних участников).
@@ -485,6 +478,12 @@ def pin_game_modules(game, *, restoring=False):
                 if fields({"races": "Расы", "classes": "Классы", "synergies": "Синергии"}[identity.split("/", 1)[0]]).get(module.CATALOG_KEY)
             }
         manifest = game[MODULE_MANIFEST]
+        if restoring and _repair_module and isinstance(manifest, dict) and _repair_module in manifest:
+            # Только неисправный модуль заменяем проверенной версией; остальные
+            # закреплённые правила и все накопления игры остаются прежними.
+            repaired = _module_current.get(_repair_module)
+            if repaired is not None:
+                manifest[_repair_module] = repaired.__hero_digest__
         if not game.get("hero_races_v2"):
             if restoring and isinstance(manifest, dict):
                 legacy_races = {"human", "slime", "beastfolk", "elf", "harpy"}
@@ -580,16 +579,12 @@ def pin_game_modules(game, *, restoring=False):
                 print(f"[HEROS] Игра {game['id']} приостановлена: {error}")
             game["hero_modules_paused"] = True
             return False
-
-
 def release_game_modules(game_id):
     with _module_lock:
         _module_sessions.pop(game_id, None)
 
-
 def game_modules_ready(game):
     return not game.get("hero_modules_paused", False)
-
 
 def hero_modules(category, *, game=None, user_id=None):
     """Доступные модули указанной категории; зависимости проверяются в том же снимке.
@@ -618,17 +613,14 @@ def hero_modules(category, *, game=None, user_id=None):
             result[module.KEY] = module
         return MappingProxyType(result)
 
-
 def hero_module(category, key, *, game=None, user_id=None):
     return hero_modules(category, game=game, user_id=user_id).get(key)
-
 
 def hero_module_hooks(modules, event):
     """Общий порядок EFFECT: ниже приоритет — раньше вызов."""
     return tuple(getattr(module, event) for module in sorted(
         (module for module in modules if event in getattr(module, "EFFECT", {})),
         key=lambda module: (module.EFFECT[event], MODULE_CATEGORIES.index(module.__hero_category__), module.KEY)))
-
 
 # ==================== ПОДКЛЮЧЕНИЕ РАСОВЫХ МЕХАНИК ====================
 def player_module(category, player, key=None):
@@ -662,18 +654,14 @@ def player_module(category, player, key=None):
             return None
         return module
 
-
 def race_module(player, key=None):
     return player_module("races", player, key)
-
 
 def class_module(player, key=None):
     return player_module("classes", player, key)
 
-
 def class_property(player, name, default=None):
     return getattr(class_module(player), name, default)
-
 
 def class_call(player, event, *args, default=None, **kwargs):
     module = class_module(player)
@@ -681,25 +669,20 @@ def class_call(player, event, *args, default=None, **kwargs):
         return getattr(module, event)(*args, **kwargs)
     return default
 
-
 def class_version(player):
     module = class_module(player)
     return [_module_identity("classes", module.KEY), module.__hero_digest__] if module else None
-
 
 def class_name(player):
     module = class_module(player)
     return (" ".join(fields("Классы").get(module.CATALOG_KEY, "").split()) or module.KEY) if module else "Временно недоступен"
 
-
 def race_name(player):
     module = race_module(player)
     return (" ".join(fields("Расы").get(module.CATALOG_KEY, "").split()) or module.KEY) if module else "Временно недоступна"
 
-
 def race_property(player, name, default=None):
     return getattr(race_module(player), name, default)
-
 
 def race_call(player, event, *args, default=None, **kwargs):
     module = race_module(player)
@@ -707,15 +690,12 @@ def race_call(player, event, *args, default=None, **kwargs):
         return getattr(module, event)(*args, **kwargs)
     return default
 
-
 def race_choices(game, player, *, duel=False):
     return race_call(player, "choices", game, player, duel=duel, default=[])
-
 
 def race_version(player):
     module = race_module(player)
     return [_module_identity("races", module.KEY), module.__hero_digest__] if module else None
-
 
 # ==================== КАТАЛОГ ГЕРОЕВ ====================
 DESCRIPTIONS_PATH = Path(__file__).resolve().parent / "db" / "descriptions.txt"
@@ -769,7 +749,6 @@ def skill_title(key):
 
 def effect_title(key):
     return option_name("Эффекты", key)
-
 
 # ==================== ОБЩИЕ ИГРОВЫЕ СООБЩЕНИЯ ====================
 DESCRIPTION = 'Выбери атаку, лечение или расовое действие.'
@@ -867,7 +846,6 @@ _LEGACY_SOCIAL_TEXTS = {
     'social_kitsune_gaze_description': '+1 к своему кубику',
 }
 
-
 def game_text(key, *, social=False, templates=None, **values):
     """Форматирует общий либо переданный модулем шаблон, не читая каталог."""
     shared = SOCIAL_TEXTS if social else GAME_TEXTS
@@ -885,19 +863,16 @@ def game_text(key, *, social=False, templates=None, **values):
         print(f"[HEROS] Ошибка игрового шаблона {key}: {error}")
         return "Сообщение недоступно."
 
-
 def boost_multiplier(action):
     # Отображение множителя процентного усиления без изменения расчётов.
     percent = 100 + action.power[0]
     whole, fraction = divmod(percent, 100)
     return str(whole) + (f",{fraction:02d}".rstrip("0") if fraction else "")
 
-
 def action_cost(player, action):
     if action.key in synergy_property(player, "ALL_MANA_ACTIONS", ()):
         return " " + game_text("cost_all_mana")
     return " " + game_text("cost_mana", mana=action.cost)
-
 
 def action_display(player, action):
     """Параметры навыка до защиты цели и случайных/одноразовых усилений."""
@@ -922,6 +897,10 @@ def action_display(player, action):
         effect, cost = hook(player, action, effect, cost)
     return effect, cost
 
+def potion_mana_amount(player):
+    if profile_keys(player)[0] == "slime" and getattr(player_synergy(player), "KEY", None) in (None, "slimelette"):
+        return 2
+    return 4 if synergy_property(player, "POTION_MANA", class_property(player, "POTION_MANA", True)) else 0
 
 def choice_description(player, choice, *, action_choice=False, fallback=""):
     """Короткий текст inline; частные эффекты принадлежат модулям героя."""
@@ -933,8 +912,7 @@ def choice_description(player, choice, *, action_choice=False, fallback=""):
     if not note:
         note = {
             "hp": "Текущие HP, мана и эффекты участников",
-            "regen_potion": ("+2 HP и +4 маны за ход, 3 хода" if synergy_property(
-                player, "POTION_MANA", class_property(player, "POTION_MANA", True))
+            "regen_potion": (f"+2 HP и +{potion_mana_amount(player)} маны за ход, 3 хода" if potion_mana_amount(player)
                 else "+2 HP за ход, 3 хода"),
             "wandering_light": "Накопить огонёк для восстановления HP и маны",
             "lionia_double": "Удвоить следующую успешную атаку",
@@ -948,7 +926,6 @@ def choice_description(player, choice, *, action_choice=False, fallback=""):
     if details and note:
         return f"{details}. {note}"
     return details or note or choice.get("description") or fallback
-
 
 def action_key(kind, action, player=None):
     default = "basic" if action.key == "basic" else action.catalog_key or f"{kind}_{action.key}"
@@ -1086,10 +1063,8 @@ def candidate_synergy(race, kind, user_id=None, *, selected=None, player=None):
         return next((m for m in candidates if m.KEY == selected), None)
     return min(candidates, key=lambda m: (getattr(m, "ORDER", 100), m.KEY), default=None)
 
-
 def synergy_catalog_key(race, kind, synergy):
     return synergy.CATALOG_KEY
-
 
 def selected_synergy(player):
     if player.get("character"):
@@ -1103,11 +1078,9 @@ def selected_synergy(player):
         return None
     return synergy
 
-
 def has_synergy(player, *keys):
     synergy = selected_synergy(player)
     return bool(synergy and synergy.thumbnail_key in keys)
-
 
 def player_synergy(player):
     for module in synergy_sources(player).values():
@@ -1197,8 +1170,8 @@ def attack_element(player, action):
 def elemental_advantage(player, opponent, action, damage):
     element = attack_element(player, action)
     side = magic_side(opponent)
-    if (element == "holy" and side == "dark") or (element == "dark_magic" and side == "light"):
-        return scale(damage, 135 if has_synergy(player, "kitsune") and action and action.key in ("slash", "break") else 115)
+    if (element == "holy" and (side == "dark" or (is_magical_attack(player, action) and class_property(opponent, "SHADOW_MAGIC", False)))) or (element == "dark_magic" and side == "light"):
+        return scale(damage, 135 if side == "dark" and has_synergy(player, "kitsune") and action and action.key in ("slash", "break") else 115)
     return damage
 
 
@@ -1467,7 +1440,7 @@ def restore_resource(player, resource, amount, *, regeneration=False, healer=Non
     restored = max(0, min(amount, cap - current))
     if restored:
         player[resource] += restored
-        if resource == "hp" and healer is not None and healer["id"] != player["id"]:
+        if resource == "hp":
             synergy_call(player, "after_heal", player)
     return restored
 
@@ -1618,6 +1591,8 @@ def mitigate_damage(ctx, player, target, damage):
     damage, dodged = class_call(player, "mitigate", player, target, damage, turn, default=(damage, False))
     if dodged:
         return 0
+
+    damage += synergy_call(player, "incoming_damage_bonus", player, default=0)
 
     return race_call(player, "mitigate", player, target, damage, default=damage)
 
@@ -2087,7 +2062,7 @@ def finish_turn(ctx, targets):
             if amount := synergy_call(player, "heal_allies", player, game["players"], number - 1, default=0):
                 report["paladin_heal"] = amount
 
-            if target["natural_roll"] == 6 and apply_samurai_bleed(player, game, number, report):
+            if target["natural_roll"] >= 5 and apply_samurai_bleed(player, game, number, report):
                 debt = ctx["load_buff"]("buff_1")
                 if debt:
                     gained = debt.add_debt(game)

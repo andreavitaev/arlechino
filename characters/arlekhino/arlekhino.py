@@ -4038,6 +4038,9 @@ def fight_hp_text(game):
         fight_effect_lines(modules, "hp_lines", game, title)
     )
 
+    if any(until >= game["turn_number"] for until in game.get("vulnerability", {}).values()):
+        stats.append(escape(hero_combat.effect_title("vulnerability")))
+
     if weapon_name:
         stats.append(
             '🔪: ' + (
@@ -4431,6 +4434,9 @@ def finish_fight_turn(game):
             "action_kind": action_kind,
             "opponent_roll": roll,
             "natural_roll": roll,
+            "physical_hit": direct_attack and skill["id"] in (
+                "normal_attack_f1", "normal_attack_f2_scythes", "normal_attack_f2_threads"
+            ),
             "hero": player,
             "report": tree_reports.get(uid, {})
         }
@@ -4470,7 +4476,6 @@ def finish_fight_turn(game):
         target["gap"] = gap
         target["attack_id"] = skill["id"]
         target["life_debt_hit"] = bool(skill.get("block_regeneration_on_win") and "buff_4" in skill.get("buffs", ()))
-        target["physical_hit"] = skill["id"] in ("normal_attack_f1", "normal_attack_f2_scythes", "normal_attack_f2_threads")
         hero_action = hero_combat.ATTACK if target.get("intuition") else target.get("hero_action")
         parried = (not target.get("skip_comparison") and direct_attack and (not can_hit or can_hit(skill, player))
                    and hero_combat.try_parry(player, game, hero_action, target["natural_roll"], target["physical_hit"], target["report"], turn["number"]))

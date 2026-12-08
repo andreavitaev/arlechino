@@ -56,6 +56,8 @@ def card_lines_0(data):
             lines.append("𝕳𝖊𝖆𝖗𝖙 𝖎𝖓 𝖒𝖞 𝖍𝖆𝖓𝖉𝖘: 30% урона напрямую в HP")
     if data.get("mercenary_parried"):
         lines.append("🔆 Парирование: атака прервана.")
+    if data.get("mercenary_vulnerability_applied"):
+        lines.append(f'{h.escape(h.effect_title("vulnerability"))}: наложена до следующего хода.')
     if data.get("mercenary_rally"):
         lines.append(f'🩸 Жажда крови: +{data["mercenary_rally"]} HP')
     return lines
@@ -67,13 +69,14 @@ BASIC_DEFENSE = True
 
 def mitigate(player, target, damage):
     gap = target.get("gap", 0)
+    damage = h.scale(damage, 100 + (0, 5, 10, 20)[min(3, player.get("mercenary_beast", 0))])
     if (target.get("intuition") and target.get("physical_hit")
             and player.get("mercenary_beast", 0) < 3 and target.get("natural_roll", 0) >= INTUITION_MIN_ROLL and gap > 0):
         reduced = h.protected_damage(damage, INTUITION_CRITICAL_PROTECTION if gap >= 3 else INTUITION_PROTECTION,
                                      penetration=target.get("light_penetration", False))
         target["report"]["mercenary_intuition_absorbed"] = damage - reduced
         return reduced
-    return h.scale(damage, 100 + (0, 5, 10, 20)[min(3, player.get("mercenary_beast", 0))])
+    return damage
 
 def profile_action(player, action, effect, cost):
     if action.key == "basic":
@@ -83,8 +86,12 @@ def profile_action(player, action, effect, cost):
 def start_basic(ctx, player, target):
     if (target["action_kind"] == "dice"
             and ctx["turn"].get("opponent_actions", {}).get(player["id"], {}).get("effect_id") != "hero_action"):
-        enabled = player.get("mercenary_beast", 0) < 3
-        target.update(defense_only=True, intuition=enabled, hero_action_title=h.skill_title("mercenary_intuition") if enabled else "Защита")
+        if not target.get("physical_hit"):
+            target.update(defense_only=False, intuition=False, hero_action_title=h.skill_title("basic"))
+        else:
+            enabled = player.get("mercenary_beast", 0) < 3
+            target.update(defense_only=True, intuition=enabled, hero_action_title=h.skill_title("mercenary_intuition") if enabled else "Защита")
+        return True
     return False
 
 # ==================== ИНТЕРФЕЙС МОДУЛЯ ====================
@@ -115,6 +122,7 @@ def parry(player, opponent, action, roll, physical, report, number):
         return False
     if not mercenary_blocks_attack(player, opponent):
         opponent.setdefault("vulnerability", {})[str(player["id"])] = number + 1
+        report["mercenary_vulnerability_applied"] = True
     report["mercenary_parried"] = True
     return True
 
@@ -133,8 +141,9 @@ def received_hit(player, target, ctx, attacker, actual, mana):
 def combat_hit(player, opponent, action, gap, report, number):
     if mercenary_blocks_attack(player, opponent):
         return
-    if not h.is_magical_attack(player, action):
+    if not h.is_magical_attack(player, action) and not report.get("_mercenary_stack_counted"):
         player["mercenary_beast"] = min(3, player.get("mercenary_beast", 0) + 1)
+        report["_mercenary_stack_counted"] = True
     if action.key == "blade":
         opponent.get("vulnerability", {}).pop(str(player["id"]), None)
     if gap > 0 and player.get("regen_block_until", 0) < number:

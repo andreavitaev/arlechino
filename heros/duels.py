@@ -135,6 +135,8 @@ _bot_id = _owner_id = None
 PENDING_INLINE = {}
 ROLL_DELAY = 3
 _TIMERS = {}
+_PUBLISH_TIMERS = {}
+_PUBLISH_DELAY = {}
 
 def register(bot, ui, owner_id, refresh_resources, *, module_loader=None, bot_id=None):
     global _bot, _ui, _refresh, _load_module, _bot_id, _owner_id
@@ -269,6 +271,50 @@ def _round_text(game):
     lines.append("Брось 🎲 ответом на это сообщение или сообщение соперника в текущем раунде.\nПобеда — 5 УП.")
     return "\n\n".join(lines)
 
+def _clear_publish_retry(game_id, kind):
+    key = (game_id, kind)
+    if timer := _PUBLISH_TIMERS.pop(key, None):
+        timer.cancel()
+    _PUBLISH_DELAY.pop(key, None)
+
+
+def _retry_publication(game_id, kind, error):
+    """Повтор публикации из сохранённого состояния, а не повтор расчёта хода."""
+    if not (isinstance(error, RequestException) or getattr(error, "error_code", 0) in (429, 500, 502, 503, 504)):
+        return False
+    key = (game_id, kind)
+    with GAME_LOCK:
+        if key in _PUBLISH_TIMERS:
+            return True
+        first = key not in _PUBLISH_DELAY
+        delay = _PUBLISH_DELAY[key] = min(60, _PUBLISH_DELAY.get(key, 4) * 2)
+        if first:
+            print(f"Ошибка публикации дуэли {game_id}: {type(error).__name__}. Повтор после восстановления связи.")
+        def retry():
+            with GAME_LOCK:
+                if _PUBLISH_TIMERS.get(key) is not timer:
+                    return
+                _PUBLISH_TIMERS.pop(key, None)
+                if kind == "round":
+                    game = GAME_SESSIONS.get(game_id)
+                    if game is not None and heros.game_modules_ready(game):
+                        _publish_round(deepcopy(game))
+                    else:
+                        _clear_publish_retry(game_id, kind)
+                else:
+                    with closing(sqlite3.connect(profiles.DB_PATH, timeout=15)) as db:
+                        row = db.execute("SELECT payload FROM duel_results WHERE game_id=? AND published=0", (game_id,)).fetchone()
+                    if row:
+                        _publish_result(json.loads(row[0]))
+                    else:
+                        _clear_publish_retry(game_id, kind)
+        timer = threading.Timer(delay, retry)
+        timer.daemon = True
+        _PUBLISH_TIMERS[key] = timer
+        timer.start()
+    return True
+
+
 def _publish_round(game):
     """Новый раунд получает собственное сообщение; состояние уже в SQLite."""
     key = game["id"]
@@ -284,6 +330,7 @@ def _publish_round(game):
         if game.get("message_id") is not None:
             try:
                 _edit(game, text, keyboard)
+                _clear_publish_retry(key, "round")
                 return
             except ApiTelegramException as error:
                 if error.error_code != 400:
@@ -293,8 +340,10 @@ def _publish_round(game):
         sent = _send(game, text, keyboard)
         game["message_id"] = sent.message_id
         save_session(game)
+        _clear_publish_retry(key, "round")
     except (ApiException, RequestException) as error:
-        print(f"Ошибка сообщения дуэли {key}: {type(error).__name__}")
+        if not _retry_publication(key, "round", error):
+            print(f"Ошибка сообщения дуэли {key}: {error}")
 
 def _finish(game, winner_id=None, *, winner_side=None, draw=False, reason=None):
     """Итог и освобождение участников — одна транзакция, без повторного зачёта."""
@@ -313,6 +362,7 @@ def _finish(game, winner_id=None, *, winner_side=None, draw=False, reason=None):
         profiles.record_duel_stats(db, key, game)
         db.execute("DELETE FROM active_duels WHERE game_id=?", (key,))
     GAME_SESSIONS.pop(key, None)
+    _clear_publish_retry(key, "round")
     _clear_pending_turn(key)
     try:
         _publish_result(game)
@@ -443,8 +493,10 @@ def _publish_result(game):
         with closing(sqlite3.connect(profiles.DB_PATH, timeout=15)) as db, db:
             db.execute("UPDATE duel_results SET payload=?, published=1 WHERE game_id=?",
                        (json.dumps(game, ensure_ascii=False), game["id"]))
+        _clear_publish_retry(game["id"], "result")
     except (ApiException, RequestException) as error:
-        print(f'Ошибка итогов дуэли {game["id"]}: {type(error).__name__}')
+        if not _retry_publication(game["id"], "result", error):
+            print(f'Ошибка итогов дуэли {game["id"]}: {error}')
 
 def callback(call):
     parts = call.data.split(":")
@@ -1235,7 +1287,8 @@ def _apply_support(game, player, item, won, roll, gap, report):
             report['note'] = 'Применение сорвано.'
         elif mode == 'potion' and _potion_allowed(game, player):
             player['potion_until'] = number + 3
-            mana_note = ', +4 маны/ход' if heros.synergy_property(player, "POTION_MANA", heros.class_property(player, "POTION_MANA", True)) else ''
+            mana = heros.potion_mana_amount(player)
+            mana_note = f', +{mana} маны/ход' if mana else ''
             report['note'] = f'{escape(heros.skill_title("regen_potion"))}: +2 HP/ход{mana_note}, 3 хода.'
         elif mode == 'light' and (light := _resource('wandering_light')):
             light.activate(player)
@@ -1398,7 +1451,7 @@ def _resolve_fight(game):
             if actual or mana_damage:
                 if heros.synergy_property(winner, "PROTECTS_ALLIES", False):
                     rec['report']['paladin_heal'] = heros.synergy_call(winner, "heal_allies", winner, _team(game, winner, alive=True), number - 1, default=0)
-                if raw[wid] == 6 and heros.is_samurai(winner):
+                if raw[wid] >= 5 and heros.is_samurai(winner):
                     recipient = _hero(game, events[0][0]) if events else loser
                     heros.apply_samurai_bleed(winner, recipient, number, rec['report'])
             heros.resolve_hidden_blades(ctx, winner)
@@ -1507,9 +1560,7 @@ def _end_fight_turn(game, ctx, light, reports, effects_by_player):
         if p['hp'] > 0:
             if before['potion'] >= number and not blocked:
                 healed = heros.restore_resource(p, 'hp', 2)
-                mana = 0
-                if heros.synergy_property(p, "POTION_MANA", heros.class_property(p, "POTION_MANA", True)):
-                    mana = heros.restore_resource(p, 'mana', 4)
+                mana = heros.restore_resource(p, 'mana', heros.potion_mana_amount(p))
                 restored = ([f'+{healed} HP'] if healed else []) + ([f'+{mana} маны'] if mana else [])
                 if restored:
                     effects.append(f'{escape(heros.skill_title("regen_potion"))}: ' + ', '.join(restored))

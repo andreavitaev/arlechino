@@ -9,7 +9,7 @@ DAMAGE_PERCENT = 85
 DODGE_CHANCE = 20
 DODGE_COOLDOWN = 2
 MITIGATION_CHANCE = 25
-MITIGATION_PERCENT = 45
+MITIGATION_PERCENT = 20
 SECOND_KNIFE_CHANCE = 24
 SECOND_KNIFE_COOLDOWN = 2
 BLOCKS_LIFE_TREE = True
@@ -72,7 +72,12 @@ def _card_section(data, section):
         text += f', −{data["second_knife_mana"]} маны'
     return [text]
 
-EFFECT = {"damage_percent": 0, "mitigate": 0, "second_knife_power": 0}
+def profile_description(player, page, value):
+    if page == "battle" and h.is_samurai(player):
+        return "\n".join(line for line in value.splitlines() if "Второй нож" not in line)
+    return value
+
+EFFECT = {"damage_percent": 0, "mitigate": 0, "second_knife_power": 0, "profile_description": 0}
 
 # ==================== ПОРЯДОК СТРОК КАРТОЧКИ ====================
 

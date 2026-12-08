@@ -364,6 +364,8 @@ def _show_effect_page(profile, page, active=None, user_id=None):
             effect, cost = heros.action_display(preview, action)
             marker = heros.attack_marker(preview, action)
             title = escape(heros.action_title(kind, action, preview))
+            if action.key == "basic" and heros.has_synergy(preview, "mercenary"):
+                title = "Обычная атака — " + title
             actions.append(f"{marker}{title} — {escape(effect + cost)}")
         if len(actions) > 2:
             lines.append("\n".join(actions))
@@ -490,7 +492,7 @@ def register(bot, show_page, answer_callback, active_hero=None, *, refresh_resou
         descriptions = heros.fields("Эффекты", "Описания")
         lines = ["<b>Эффекты</b>"]
         for key, name in names.items():
-            if name:
+            if name and key not in ("geo", "crystallization"):
                 body = descriptions.get(key) or "Описание пока не добавлено."
                 lines.append(_expandable_description(f"<b>{escape(heros.effect_title(key))}</b>\n{body}"))
         if len(lines) == 1:
