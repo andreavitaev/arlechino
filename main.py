@@ -64,7 +64,7 @@ RUNTIME_WORKER = "--runtime-worker" in sys.argv
 RUNTIME_REQUIRED = {
     "heros/heros.py", "heros/profiles.py", "heros/duels.py",
     "characters/arlekhino/arlekhino.py", "heros/db/descriptions.txt",
-    "heros/db/media.py", "characters/arlekhino/data/text/person.txt",
+    "heros/db/media.py", "characters/arlekhino/resources/text/person.txt",
 }
 MAINTENANCE_TEXT = (
     "Функции бота временно ограничены из-за непредвиденной ошибки. "
@@ -151,6 +151,14 @@ def runtime_preflight():
     paths = runtime_files()
     with closing(runtime_db()) as db:
         known = {row[0] for row in db.execute("SELECT path FROM runtime_modules")}
+    # Убираем старые имена только для действительно переименованных ресурсов.
+    old_names = {name for name in known - paths.keys()
+                 if name.startswith("characters/arlekhino/data/")
+                 and name.replace("/data/", "/resources/", 1) in paths}
+    if old_names:
+        with closing(runtime_db()) as db, db:
+            db.executemany("DELETE FROM runtime_modules WHERE path=?", [(name,) for name in old_names])
+        known -= old_names
     errors = []
     for name in sorted(known | RUNTIME_REQUIRED | paths.keys()):
         if name not in paths:
@@ -235,7 +243,7 @@ def runtime_send_log(bot, text, *, is_error=False):
 def runtime_sessions():
     """Читает только зафиксированные сессии; не изменяет игровые базы."""
     paths = [ROOT_DIR / "heros" / "db" / "heros.sqlite3"]
-    paths.extend((ROOT_DIR / "characters").glob("*/data/db/*.sqlite3"))
+    paths.extend((ROOT_DIR / "characters").glob("*/resources/db/*.sqlite3"))
     sessions = []
     for path in paths:
         if not path.is_file():
@@ -309,6 +317,15 @@ class RuntimeExceptionHandler:
         return False  # Оставляем штатную запись TeleBot в журнале.
 
 
+def runtime_request_restart(bot):
+    """Запрос владельца обрабатывает управляющий процесс, а не игровой поток."""
+    runtime_set(restart_requested="1")
+    try:
+        bot.send_message(OWNER_ID, "Запрошена повторная проверка модулей и перезагрузка игрового процесса.", parse_mode=None)
+    except (ApiException, RequestException):
+        pass
+
+
 def runtime_supervisor():
     """Горячая замена рабочего процесса без перезапуска контейнера.
     Во время ошибки только служебные команды обслуживаются главным процессом.
@@ -321,7 +338,7 @@ def runtime_supervisor():
     pending = None
     offset = None
     retry_at = 0.0
-    runtime_set(phase="checking", stop="0", fault="", supervisor_pid=os.getpid())
+    runtime_set(phase="checking", stop="0", fault="", restart_requested="0", supervisor_pid=os.getpid())
 
     def stop_worker():
         nonlocal worker
@@ -359,7 +376,11 @@ def runtime_supervisor():
         while True:
             current = runtime_signature()
             phase, fault = runtime_get("phase"), runtime_get("fault")
-            if worker is not None and (worker.poll() is not None or fault or current != previous):
+            manual = runtime_get("restart_requested") == "1"
+            if manual:
+                runtime_set(restart_requested="0")
+                retry_at = 0.0
+            if worker is not None and (manual or worker.poll() is not None or fault or current != previous):
                 changed = current != previous
                 stop_worker()
                 try:
@@ -371,19 +392,25 @@ def runtime_supervisor():
                     continue
                 if fault and phase != "network_wait":
                     pause(fault)
-                if phase == "network_wait":
+                if manual:
+                    pending = current
+                elif phase == "network_wait":
                     retry_at = time.monotonic() + 10
                     pending = current
                 elif changed:
                     pending = current
                 elif not fault:
                     pause("Рабочий процесс неожиданно остановлен.")
+                    pending, retry_at = current, time.monotonic() + 30
+                else:
+                    pending, retry_at = current, time.monotonic() + 30
                 previous = current
-            if worker is None and (previous is None or current != previous or (pending == current and time.monotonic() >= retry_at)):
+            if worker is None and (manual or previous is None or current != previous or (pending == current and time.monotonic() >= retry_at)):
                 previous, pending = current, None
                 errors = runtime_preflight()
                 if errors:
                     pause("Отключены модули: " + ", ".join(errors))
+                    pending, retry_at = current, time.monotonic() + 30
                 else:
                     runtime_set(phase="starting", stop="0", fault="", fault_trace="")
                     worker = subprocess.Popen([sys.executable, str(ROOT_DIR / "main.py"), "--runtime-worker"], cwd=ROOT_DIR)
@@ -401,7 +428,9 @@ def runtime_supervisor():
                         message = getattr(update, "message", None)
                         call = getattr(update, "callback_query", None)
                         query = getattr(update, "inline_query", None)
-                        if message and message.from_user and message.from_user.id == OWNER_ID and (message.text or "").split(" ", 1)[0].split("@", 1)[0] == "/modules":
+                        if message and message.from_user and message.from_user.id == OWNER_ID and (message.text or "").split(" ", 1)[0].split("@", 1)[0] == "/restart":
+                            runtime_request_restart(service)
+                        elif message and message.from_user and message.from_user.id == OWNER_ID and (message.text or "").split(" ", 1)[0].split("@", 1)[0] == "/modules":
                             runtime_send_log(service, runtime_report())
                         elif message and (message.text or "").split(" ", 1)[0].split("@", 1)[0] in ("/start", "/help", "/fight", "/check", "/duel", "/hp", "/me", "/rasa", "/class", "/effects", "/about", "/stat"):
                             service.send_message(message.chat.id, MAINTENANCE_TEXT, message_thread_id=getattr(message, "message_thread_id", None))
@@ -431,7 +460,7 @@ def load_optional_module(name, *, refresh=False):
     path = ROOT_DIR.joinpath(*parts).with_suffix(".py")
     reloadable = (
         (len(parts) == 4 and parts[0] == "characters"
-         and (parts[2] in ("skills", "buffs_debuffs") or parts[2:] == ["data", "media"]))
+         and (parts[2] in ("skills", "buffs_debuffs") or parts[2:] == ["resources", "media"]))
         or (len(parts) == 3 and parts[0] == "characters" and parts[2] == "weapon")
         or name in ("heros.lionia", "heros.wandering_light", "heros.db.media")
     )
@@ -470,7 +499,7 @@ def load_optional_module(name, *, refresh=False):
             dictionaries, functions = (), ()
             if name == "heros.db.media":
                 dictionaries, functions = ("HERO_THUMBNAILS",), ("hero_thumbnail",)
-            elif parts[-2:] == ["data", "media"]:
+            elif parts[-2:] == ["resources", "media"]:
                 dictionaries = ("SOCIAL_THUMBNAILS", "FIGHT_THUMBNAILS",
                                 "CHANNEL_AVATARS", "FIGHT_TURN_MEDIA",
                                 "PHASE_TRANSITION_MEDIA", "FIRST_ATTACK_AUDIO", "RESULT_MEDIA")
@@ -1615,7 +1644,8 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
             text += (
                 "\n\n<b>Для владельца</b>\n"
                 "/file_id — показать ID файла. Отправь команду ответом на медиа.\n"
-                "/modules — состояние всех модулей и текстовых ресурсов."
+                "/modules — состояние всех модулей и текстовых ресурсов.\n"
+                "/restart — проверка модулей и перезагрузка игрового процесса."
             )
 
         ui.send_or_edit(chat_id, text, message_id=message_id)
@@ -2007,6 +2037,11 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
         if message.from_user and message.from_user.id == OWNER_ID:
             owner_notice(runtime_report())
 
+    def command_restart(message):
+        if message.from_user and message.from_user.id == OWNER_ID and RUNTIME_WORKER:
+            runtime_request_restart(bot)
+
+    bot.message_handler(commands=['restart'])(command_restart)
     bot.message_handler(commands=['modules'])(command_modules)
     bot.message_handler(commands=['start'])(command_start)
     bot.message_handler(commands=['help'])(command_help)
@@ -2252,7 +2287,7 @@ def main():
 
     if heros is not None and profiles is not None:
         heros.configure_catalog(ui.parse_categories, ui.read_catalog_text, OWNER_ID)
-        legacy_db = ROOT_DIR / "characters" / "arlekhino" / "data" / "db" / "arlechino.sqlite3"
+        legacy_db = ROOT_DIR / "characters" / "arlekhino" / "resources" / "db" / "arlechino.sqlite3"
         try:
             profiles.init_storage(legacy_db_path=legacy_db)
             heros.init_hero_modules(notice=owner_notice)
@@ -2304,7 +2339,7 @@ def main():
             for key, module in characters.items():
                 prefix = f"characters.{key}"
                 base = ROOT_DIR / "characters" / key
-                names.append(f"{prefix}.data.media")
+                names.append(f"{prefix}.resources.media")
                 if key in game_characters:
                     names.append(f"{prefix}.weapon")
                     for folder in ("skills", "buffs_debuffs"):
@@ -2314,7 +2349,7 @@ def main():
                             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", path.stem)
                             and not path.stem.startswith("_")
                         )
-                catalog_paths.append(base / "data" / "text" / "person.txt")
+                catalog_paths.append(base / "resources" / "text" / "person.txt")
             if heroes_enabled:
                 names.extend(("heros.db.media", "heros.lionia", "heros.wandering_light"))
             if heros is not None:
@@ -2328,7 +2363,7 @@ def main():
             # Обновляем ссылки только после успешной публикации новой версии.
             hero_media = load_optional_module("heros.db.media") if heros is not None else None
             for key, module in characters.items():
-                module.media_settings = load_optional_module(f"characters.{key}.data.media")
+                module.media_settings = load_optional_module(f"characters.{key}.resources.media")
                 module.hero_media = hero_media
                 if changed:
                     module.PENDING_INLINE.clear()

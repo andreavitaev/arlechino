@@ -34,8 +34,8 @@ hero_busy = None
 ABOUT_PREFIX = "about:" + blake2s(__package__.encode(), digest_size=4).hexdigest() + ":"
 BASE_DIR = Path(__file__).resolve().parent
 
-TEXT_DIR = BASE_DIR / "data" / "text"
-DB_PATH = BASE_DIR / "data" / "db" / "arlechino.sqlite3"
+TEXT_DIR = BASE_DIR / "resources" / "text"
+DB_PATH = BASE_DIR / "resources" / "db" / "arlechino.sqlite3"
 
 # ==================== ИГРОВОЕ СОСТОЯНИЕ ====================
 MAX_CHECK_PLAYERS = 4 # Максимальное количество игроков в одной проверке
@@ -2942,7 +2942,7 @@ def confirm_skill(call):
                 skill.update(target_id=target["id"], target_tag=player_label(target))
 
             outcome = (
-                f"Применён <u>{escape(skill["title"])}</u>"
+                f"Применён <u>{escape(skill['title'])}</u>"
             )
         else:
             skill = next(
@@ -2961,7 +2961,7 @@ def confirm_skill(call):
                 return
 
             outcome = (
-                f"Применён <u>{escape(skill["title"])}</u>"
+                f"Применён <u>{escape(skill['title'])}</u>"
             )
 
         content = (
