@@ -161,6 +161,13 @@ def duel_status_lines(player):
 def duel_attack_note():
     return f'{h.escape(h.effect_title("fairy_curse"))}: урон ×2'
 
+# ==================== ПРОФИЛЬ ====================
+def profile_description(player, page, value):
+    if page == "battle" and h.has_synergy(player, "fairy"):
+        return "\n".join(line for line in value.splitlines()
+                         if not line.startswith("↳ Может поглотить павшего союзника"))
+    return value
+
 # ==================== СОЦИАЛЬНЫЕ НАВЫКИ ====================
 def social_trigger(player, raw, opponent_total):
     return player.get("previous_social_loss", False)
@@ -198,3 +205,5 @@ def card_lines_attack_effect(data):
     return _card_section(data, 'attack_effect')
 
 EFFECT.update({"card_lines_regen": 70, "card_lines_exhaustion": 100, "card_lines_light_cost": 110, "card_lines_attack_effect": 200})
+
+EFFECT["profile_description"] = 0

@@ -4535,6 +4535,7 @@ def finish_fight_turn(game):
             )
 
             recipient = hero_combat.combat_value(player, "redirect_attack", game, game)
+            event_start = len(ctx.get("damage_events", []))
             if recipient is not game:
                 action = target.get("hero_action") or hero_combat.ATTACK
                 hit = {"report": {}, "physical_hit": not hero_combat.is_magical_attack(player, action),
@@ -4549,6 +4550,9 @@ def finish_fight_turn(game):
             else:
                 damage = min(game["hp"], target["damage"])
                 hero_combat.lose_hp(game, damage)
+            if spirit := modules.get("lionia"):
+                redirected_damage = sum(hp + mana for _, hp, mana in ctx.get("damage_events", [])[event_start:])
+                spirit.finish_attack(player, target["report"], damage + redirected_damage)
             target["report"]["damage_to_arlechino"] = damage
             if damage:
                 action = target.get("hero_action")

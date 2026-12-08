@@ -11,6 +11,7 @@ EMOJI = '🦋'
 
 # ==================== ПАРАМЕТРЫ ====================
 FAIRY_SUPPORT = True
+BLOCKS_ABSORB = True
 
 LEGACY_DEFAULT = True
 
@@ -25,9 +26,11 @@ TEXTS = {
 # ==================== ПОМОЩЬ В БОЮ ====================
 
 def borrow_light(game, player, light, payment, remaining):
-    actions = game["turn"].get("opponent_actions", {})
+    actions = (game.get("turn") or {}).get("opponent_actions", {})
     for ally in game["players"]:
         if ally["id"] == player["id"] or ally["hp"] <= 0:
+            continue
+        if "side" in player and (ally.get("side") != player["side"] or not h.has_synergy(ally, "fairy")):
             continue
         action = actions.get(ally["id"], {})
         reserve = int(action.get("effect_id") == "scarlet_bind" and action.get("choice", {}).get("mode") == "light")
@@ -52,9 +55,11 @@ def duel_help_choices(game, player, number, resource, team, blocked):
     choices = []
     if light and light.level(player) < light.stack_limit(player) and not blocked(player, number) and h.skill_title('wandering_light'):
         choices.append(dict(mode='light', title=h.skill_title('wandering_light'), key='wandering_light', kind='support'))
-    if light and fairy and light.level(player) >= fairy.light_cost(player) and h.skill_title('fairy'):
-        if h.skill_title('fairy_double'):
+    if light and fairy and fairy.can_summon(game, player, light):
+        if h.skill_title('fairy_double') and fairy.light_payment(game, player, light, 'double'):
             choices.append(dict(mode='double', title=h.skill_title('fairy_double'), key='fairy_double', kind='support'))
+        if light.level(player) < fairy.light_cost(player):
+            return choices
         if h.skill_title('fairy_revive'):
             for ally in team(game, player):
                 if h.light_allowed(ally) and fairy.can_revive(ally):
@@ -74,8 +79,13 @@ def duel_help(game, player, item, report, resource, team):
         return True
     local = {**game, 'players': team(game, player), 'turn': {'number': game['round_number'], 'opponent_actions': {}}}
     fairy.apply_support({'game': local, 'turn': local['turn'], 'load_buff': lambda k: light if k == 'wandering_light' else None}, player,
-                        {'mode': item['mode'], 'target_id': item['recipient']}, report)
-    report['note'] = 'Помощь Феи применена.' if not report.get('lionia_failed') else 'Помощь Феи недоступна.'
+                        {'mode': item['mode'], 'target_id': item.get('recipient', player['id'])}, report)
+    if report.get('lionia_failed'):
+        report['note'] = 'Помощь Феи недоступна.'
+    else:
+        report['note'] = f'Помощь Феи: −{report.get("lionia_spent", 0)} огонька.'
+        if borrowed := report.get('fairy_borrowed_light'):
+            report['note'] += f' Огоньки союзников: −{borrowed}.'
     return True
 
 # ==================== ИНТЕРФЕЙС МОДУЛЯ ====================
@@ -91,7 +101,7 @@ EFFECT = {
 def duel_recipient_lines(player):
     lines = []
     if player.get("fairy_double"):
-        lines.append("🦋 Усиленный выпад: следующий успешный удар ×2")
+        lines.append("🦋 Усиленный выпад: следующий удар с уроном ×2")
     if player.get("lionia_revive_turn"):
         lines.append("🦋 Фея: ожидается воскрешение")
     return lines

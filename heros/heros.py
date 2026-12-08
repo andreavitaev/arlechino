@@ -915,11 +915,11 @@ def choice_description(player, choice, *, action_choice=False, fallback=""):
             "regen_potion": (f"+2 HP и +{potion_mana_amount(player)} маны за ход, 3 хода" if potion_mana_amount(player)
                 else "+2 HP за ход, 3 хода"),
             "wandering_light": "Накопить огонёк для восстановления HP и маны",
-            "lionia_double": "Удвоить следующую успешную атаку",
-            "fairy_double": "Удвоить следующую успешную атаку цели",
-            "lionia_revive": "Воскресить союзника с 1 HP",
-            "fairy_revive": "Воскресить союзника с 1 HP",
-            "lionia_guard": "Пережить смертельный удар с 1 HP",
+            "lionia_double": f"{3 - synergy_property(player, 'LIONIA_DISCOUNT', 0)} огонька. Удваивает следующий удар с уроном",
+            "fairy_double": "3 огонька, можно взять у союзников. Удваивает следующий удар цели с уроном",
+            "lionia_revive": f"{3 - synergy_property(player, 'LIONIA_DISCOUNT', 0)} огонька. Воскрешение с 1 HP в следующем ходу",
+            "fairy_revive": "3 своих огонька. Воскрешение с 1 HP в следующем ходу",
+            "lionia_guard": "3 своих огонька. Пережить смертельный удар с 1 HP",
             "help_sanity": "Снять 1 накопление Зверя Тьмы у союзника",
             "light_in_darkness": "Снять 2 накопления Зверя Тьмы у союзника",
         }.get(key, "")

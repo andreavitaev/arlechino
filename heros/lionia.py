@@ -24,7 +24,7 @@ TEXTS = {
     'lionia_failed': '{skill}: действие недоступно или не хватило огоньков',
     'lionia_revive_pending': '{skill}: ожидается воскрешение',
     'lionia_revived': '{skill}: воскрешён',
-    'lionia_double': '{skill}: следующий успешный удар ×{multiplier}',
+    'lionia_double': '{skill}: следующий удар с уроном ×{multiplier}',
     'lionia_guard': '{skill} защитит от следующего смертельного удара.',
     'lionia_used': '{skill}: урон ×{multiplier}',
     'lionia_curse_conflict': '(не складывается с эффектом {effect})',
@@ -43,7 +43,7 @@ def is_empowered(ctx, player, target):
         ctx["game"]["phase"] == 2
         and light_allowed(player)
         and target["action_kind"] in ("dice", "hero_attack")
-        and bool(player.get("lionia_double"))
+        and bool(player.get("lionia_double") or player.get("fairy_double"))
         and (not synergy_property(player, "BLOCKS_LIONIA", False) or player.get("fairy_double"))
     )
 
@@ -154,7 +154,7 @@ def apply_support(ctx, player, choice, report):
     elif mode == "double":
         if (
             game["phase"] != 2 or recipient is None or recipient["hp"] <= 0
-            or recipient.get("lionia_double")
+            or recipient.get("lionia_double") or recipient.get("fairy_double")
         ):
             report["lionia_failed"] = True
             return
@@ -237,20 +237,35 @@ def on_turn_start(game):
                 unblock_resurrected(game, player["id"])
 
 # ===== УДВОЕНИЕ УРОНА =====
-def on_opponent_damage(ctx, player, target):
-    if (
-        is_empowered(ctx, player, target)
-        and target["damage"] > 0
-        and ctx["game"]["hp"] > 0
-    ):
-        if not target["report"].get("fairy_curse_hit"):
-            target["report"]["lionia_damage_before"] = target["damage"]
-            target["damage"] *= DAMAGE_MULTIPLIER
-            target["report"]["lionia_damage_after"] = target["damage"]
+def empower_attack(player, damage, report, *, already_doubled=False):
+    """Усиление рассчитывается до защиты, но расходуется после попадания."""
+    if damage <= 0 or not light_allowed(player) or not (player.get("lionia_double") or player.get("fairy_double")):
+        return damage
+    report["_lionia_attempt"] = True
+    if not already_doubled:
+        report["lionia_damage_before"] = damage
+        damage *= DAMAGE_MULTIPLIER
+        report["lionia_damage_after"] = damage
+    return damage
 
-        player.pop("lionia_double", None)
-        target["report"]["fairy_double_used"] = bool(player.pop("fairy_double", False))
-        target["report"]["lionia_used"] = True
+
+def finish_attack(player, report, actual):
+    if not report.pop("_lionia_attempt", False):
+        return False
+    if actual <= 0:
+        report.pop("lionia_damage_before", None)
+        report.pop("lionia_damage_after", None)
+        return False
+    player.pop("lionia_double", None)
+    report["fairy_double_used"] = bool(player.pop("fairy_double", False))
+    report["lionia_used"] = True
+    return True
+
+
+def on_opponent_damage(ctx, player, target):
+    if is_empowered(ctx, player, target) and ctx["game"]["hp"] > 0:
+        target["damage"] = empower_attack(player, target["damage"], target["report"],
+                                          already_doubled=bool(target["report"].get("fairy_curse_hit")))
 
 # ===== СОХРАНЕНИЕ ПОКАЗАТЕЛЕЙ =====
 def player_snapshot(player, completed_turn):

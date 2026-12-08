@@ -860,7 +860,7 @@ def _history_pages(game):
 
 def _potion_allowed(game, player):
     return not any((heros.class_property(p, "BLOCKS_POTION", False) and not heros.synergy_property(p, "ALLOW_POTION", False))
-                   or heros.synergy_property(p, "BLOCKS_POTION", False) for p in _team(game, player))
+                   or heros.synergy_property(p, "BLOCKS_POTION", False) for p in _team(game, player, alive=True))
 
 def _blocked(player, number):
     return player.get('regen_block_until', 0) >= number
@@ -1469,12 +1469,12 @@ def _resolve_fight(game):
             if bonus := heros.harpy_physical_bonus(winner, magical, opponent=loser):
                 rec['report']['harpy_damage_bonus'] = bonus
             curse = heros.race_call(winner, "consume_attack_bonus", winner, default=False)
-            double = heros.light_allowed(winner) and winner.pop('fairy_double', False)
-            if heros.light_allowed(winner):
-                winner.pop('lionia_double', None)
-            if curse or double:
+            if curse:
                 damage *= 2
-                rec['report']['note'] = '🦋 Урон ×2' if double else heros.race_call(winner, "duel_attack_note", default="")
+                rec['report']['note'] = heros.race_call(winner, "duel_attack_note", default="")
+            fairy = _resource('lionia')
+            if fairy and winner.get('fairy_double'):
+                damage = fairy.empower_attack(winner, damage, rec['report'], already_doubled=curse)
             damage = heros.swamp_boost_damage(winner, damage)
             hit = records[lid]
             hit['gap'] = gap
@@ -1499,6 +1499,8 @@ def _resolve_fight(game):
                 ctx.setdefault('hero_extra_reports', {}).setdefault(recipient['id'], {}).update(hit['report'])
             actual = sum(hp for _, hp, mana in events)
             mana_damage = sum(mana for _, hp, mana in events)
+            if fairy and fairy.finish_attack(winner, rec['report'], actual + mana_damage):
+                rec['report']['note'] = '🦋 Усиленный выпад: урон ×2' if not curse else '🦋 Усиленный выпад: урон ×2 (не складывается с проклятием Феи)'
             for recipient_id, _, _ in events:
                 recipient = _hero(game, recipient_id)
                 if recipient is None:
