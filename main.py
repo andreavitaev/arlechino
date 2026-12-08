@@ -123,6 +123,8 @@ def init_runtime_storage():
         db.execute("CREATE TABLE IF NOT EXISTS runtime_modules (path TEXT PRIMARY KEY, digest TEXT, status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '')")
         db.execute("CREATE TABLE IF NOT EXISTS runtime_snapshots (source TEXT NOT NULL, game_id TEXT NOT NULL, payload TEXT NOT NULL, saved_at REAL NOT NULL, PRIMARY KEY(source, game_id))")
         db.execute("CREATE TABLE IF NOT EXISTS runtime_chats (chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, notified INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat_id,thread_id))")
+        db.execute("CREATE TABLE IF NOT EXISTS runtime_blacklist (user_id INTEGER PRIMARY KEY)")
+        db.execute("CREATE TABLE IF NOT EXISTS runtime_users (user_id INTEGER PRIMARY KEY, username TEXT NOT NULL COLLATE NOCASE UNIQUE)")
 
 
 def runtime_get(key, default=""):
@@ -135,6 +137,149 @@ def runtime_set(**values):
     with closing(runtime_db()) as db, db:
         db.executemany("INSERT INTO runtime_control(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                        [(key, str(value)) for key, value in values.items()])
+
+
+# ==================== ЧЁРНЫЙ СПИСОК ====================
+BLACKLIST_COMMANDS = {"/blacklist", "/block", "/udblock"}
+
+
+def blacklist_update_user(update):
+    # Проверяем автора обновления, а не автора сообщения в callback или reply.
+    for field in ("message", "edited_message", "callback_query", "inline_query",
+                  "chosen_inline_result", "my_chat_member", "chat_member", "chat_join_request",
+                  "channel_post", "edited_channel_post", "shipping_query", "pre_checkout_query"):
+        event = getattr(update, field, None)
+        if event is not None:
+            return getattr(event, "from_user", None)
+    return None
+
+
+def blacklist_is_blocked(user_id):
+    if user_id is None or user_id == OWNER_ID:
+        return False
+    with closing(runtime_db()) as db:
+        return db.execute("SELECT 1 FROM runtime_blacklist WHERE user_id=?", (user_id,)).fetchone() is not None
+
+
+def blacklist_observe(user):
+    if user is None or getattr(user, "is_bot", False):
+        return
+    username = (getattr(user, "username", None) or "").lower()
+    with closing(runtime_db()) as db, db:
+        old = db.execute("SELECT username FROM runtime_users WHERE user_id=?", (user.id,)).fetchone()
+        if (old[0] if old else "") == username:
+            return
+        if old:
+            db.execute("DELETE FROM runtime_users WHERE user_id=?", (user.id,))
+        if username:
+            db.execute("DELETE FROM runtime_users WHERE username=?", (username,))
+            db.execute("INSERT INTO runtime_users(user_id,username) VALUES (?,?)", (user.id, username))
+
+
+def blacklist_command(bot, message, command, argument):
+    if getattr(message, "sender_chat", None) is not None or message.from_user.id != OWNER_ID:
+        return
+    location = {"message_thread_id": message.message_thread_id} if getattr(message, "is_topic_message", False) else {}
+
+    def reply(text):
+        bot.send_message(message.chat.id, text, parse_mode=None, **location)
+
+    if command == "/blacklist":
+        if argument:
+            reply("Использование: /blacklist — весь чёрный список.")
+            return
+        with closing(runtime_db()) as db:
+            rows = db.execute("SELECT b.user_id,u.username FROM runtime_blacklist b LEFT JOIN runtime_users u ON u.user_id=b.user_id WHERE b.user_id<>? ORDER BY b.user_id", (OWNER_ID,)).fetchall()
+        if not rows:
+            reply("Чёрный список пуст.")
+            return
+        text = f"Чёрный список ({len(rows)}):\n" + "\n".join(
+            f"{i}. {uid}" + (f" | @{username}" if username else "")
+            for i, (uid, username) in enumerate(rows, 1))
+        if len(text.encode("utf-16-le")) // 2 > 3900:
+            with io.BytesIO(text.encode("utf-8")) as document:
+                document.name = "blacklist.txt"
+                bot.send_document(message.chat.id, document, caption="Чёрный список", parse_mode=None, **location)
+        else:
+            reply(text)
+        return
+
+    replied = getattr(message, "reply_to_message", None)
+    target = None
+    if replied and not getattr(replied, "sender_chat", None):
+        target = getattr(replied, "from_user", None)
+    if not argument:
+        uid = getattr(target, "id", None)
+    elif re.fullmatch(r"[0-9]{1,16}", argument):
+        uid = int(argument)
+    elif re.fullmatch(r"@[A-Za-z0-9_]{1,32}", argument):
+        with closing(runtime_db()) as db:
+            row = db.execute("SELECT user_id FROM runtime_users WHERE username=?", (argument[1:],)).fetchone()
+        uid = row[0] if row else None
+        # Ответ на сообщение тоже позволяет установить ID, даже если имя ещё неизвестно.
+        if uid is None and target and (getattr(target, "username", None) or "").lower() == argument[1:].lower():
+            uid = target.id
+        if uid is None:
+            reply("Этот @username пока неизвестен боту. Укажи числовой ID или ответь на сообщение пользователя.")
+            return
+    else:
+        uid = None
+    if not isinstance(uid, int) or not 0 < uid < 2**52:
+        reply(f"Использование: {command} @username, {command} user_id или ответом на сообщение пользователя.")
+        return
+    if uid == OWNER_ID:
+        reply("Владельца бота нельзя внести в чёрный список.")
+        return
+    with closing(runtime_db()) as db, db:
+        # Ответ может содержать старое имя; не заменяем им уже известные данные.
+        if target and target.id == uid and getattr(target, "username", None):
+            db.execute("INSERT OR IGNORE INTO runtime_users(user_id,username) VALUES (?,?)", (uid, target.username.lower()))
+        if command == "/block":
+            changed = db.execute("INSERT OR IGNORE INTO runtime_blacklist(user_id) VALUES (?)", (uid,)).rowcount
+            text = "внесён в чёрный список" if changed else "уже в чёрном списке"
+        else:
+            changed = db.execute("DELETE FROM runtime_blacklist WHERE user_id=?", (uid,)).rowcount
+            text = "исключён из чёрного списка" if changed else "не находится в чёрном списке"
+    reply(f"Пользователь {uid} {text}.")
+
+
+def blacklist_accept_update(bot, update):
+    user = blacklist_update_user(update)
+    blacklist_observe(user)
+    if blacklist_is_blocked(getattr(user, "id", None)):
+        return False
+    message = getattr(update, "message", None)
+    if message is None or user is None or getattr(message.chat, "type", None) not in ("private", "group", "supergroup"):
+        return True
+    parts = (getattr(message, "text", None) or "").strip().split(maxsplit=1)
+    if not parts:
+        return True
+    command, _, addressed = parts[0].lower().partition("@")
+    if command not in BLACKLIST_COMMANDS:
+        return True
+    if user.id != OWNER_ID:
+        return False
+    try:
+        if addressed:
+            username = runtime_get("bot_username") or bot.get_me().username
+            if addressed != username.lower():
+                return False
+        blacklist_command(bot, message, command, parts[1].strip() if len(parts) > 1 else "")
+    except (ApiException, RequestException) as error:
+        print(f"Ошибка ответа чёрного списка: {type(error).__name__}")
+    return False
+
+
+class BlacklistBot(telebot.TeleBot):
+    def process_new_updates(self, updates):
+        # Служебные команды обрабатываются до передачи событий игровым потокам.
+        accepted = [update for update in updates if blacklist_accept_update(self, update)]
+        accepted = [update for update in accepted if not blacklist_is_blocked(getattr(blacklist_update_user(update), "id", None))]
+        if accepted:
+            super().process_new_updates(accepted)
+        # Даже полностью отфильтрованная пачка должна подтверждаться polling.
+        if updates:
+            self.last_update_id = max(self.last_update_id, max(update.update_id for update in updates))
 
 
 def runtime_files():
@@ -464,6 +609,8 @@ def runtime_supervisor():
                                                   allowed_updates=["message", "callback_query", "inline_query"])
                     for update in updates:
                         offset = update.update_id + 1
+                        if not blacklist_accept_update(service, update):
+                            continue
                         message = getattr(update, "message", None)
                         call = getattr(update, "callback_query", None)
                         query = getattr(update, "inline_query", None)
@@ -1687,7 +1834,11 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
                 "\n\n<b>Для владельца</b>\n"
                 "/file_id — показать ID файла. Отправь команду ответом на медиа.\n"
                 "/modules — состояние всех модулей и текстовых ресурсов.\n"
-                "/restart — проверка модулей и перезагрузка игрового процесса."
+                "/restart — проверка модулей и перезагрузка игрового процесса.\n"
+                "/blacklist — чёрный список.\n"
+                "/block — внести пользователя в чёрный список.\n"
+                "/udblock — исключить пользователя из чёрного списка.\n"
+                "В ЛС и группах: @username, user_id или ответ на сообщение (для /block и /udblock)."
             )
 
         ui.send_or_edit(chat_id, text, message_id=message_id)
@@ -2378,10 +2529,11 @@ def register_character_events(bot, characters, game_characters, session_lock, re
 
 # ==================== ЗАПУСК БОТА ====================
 def main():
-    bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML", exception_handler=RuntimeExceptionHandler())
+    bot = BlacklistBot(BOT_TOKEN, parse_mode="HTML", exception_handler=RuntimeExceptionHandler())
     setup_owner_notifications(bot)
 
     me = bot.get_me()
+    runtime_set(bot_username=me.username or "")
     ui = TelegramUI(bot)
 
     # Необязательные персонажи в characters/<имя>/<имя>.py.
