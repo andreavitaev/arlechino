@@ -1,3 +1,4 @@
+from dataclasses import replace
 from .. import heros as h
 
 # ==================== ОСНОВНЫЕ ДАННЫЕ ====================
@@ -17,6 +18,15 @@ BLOCKS_POTION = True
 HOLY_ATTACK = True
 
 SOCIAL_DOGMAS = True
+
+# ==================== БОЕВЫЕ НАВЫКИ ====================
+ACTION_DESCRIPTIONS = {
+    "paladin_blade": "Магия света: +15% против Тьмы и Теневой магии, обходит Магическую оболочку.",
+}
+
+def actions(player, actions):
+    return tuple(replace(action, power=(5, 8, 11), catalog_key="paladin_blade", media_key="paladin_blade")
+                 if action.key == "blade" else action for action in actions)
 
 # ==================== ИГРОВЫЕ СООБЩЕНИЯ ====================
 TEXTS = {
@@ -104,6 +114,7 @@ STATE_KEYS = ('retribution_level', 'retribution_until')
 
 # ==================== ИНТЕРФЕЙС МОДУЛЯ ====================
 EFFECT = {
+    'actions': 0,
     'card_lines_0': 90,
     'card_lines_1': 140,
     'card_lines_2': 180,

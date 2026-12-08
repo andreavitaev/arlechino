@@ -17,6 +17,8 @@ MANA_PER_MARK = 2
 
 # ==================== МАГИЧЕСКАЯ ОБОЛОЧКА ====================
 def damage_resource(player, damage, target, ctx):
+    if target.get("attack_element") == "holy" and target.get("physical_hit") is False:
+        return damage
     spent = min(player["mana"], damage)
     player["mana"] -= spent
     report = target["report"] if target.get("hero", player) is player else ctx.setdefault("hero_extra_reports", {}).setdefault(player["id"], {})

@@ -1530,8 +1530,13 @@ def _resolve_fight(game):
             if counter:
                 ctx['allies'] = _team(game, winner)
                 before_counter = {p['id']: p['hp'] for p in ctx['allies']}
+                holy = bool(hit['report'].get('neko_counter_holy'))
+                if holy:
+                    counter_action = heros.Action('neko_counter', (0, 0, 0), damage_type='magical', element='holy')
+                    counter = heros.elemental_advantage(loser, winner, counter_action, counter)
                 retaliation = {'report': {}, 'result': '',
-                               'light_penetration': bool(hit['report'].get('neko_counter_holy') and heros.randrange(100) < 50)}
+                               'attack_element': 'holy' if holy else '', 'physical_hit': not holy,
+                               'light_penetration': bool(holy and heros.randrange(100) < 50)}
                 counter = heros.mitigate_damage(ctx, winner, retaliation, counter)
                 heros.receive_damage(ctx, winner, retaliation, counter, record_hit=False, attacker=loser)
                 hit['report']['neko_counter_damage'] = sum(before_counter[p['id']] - p['hp'] for p in ctx['allies'])
