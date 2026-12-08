@@ -88,7 +88,7 @@ EFFECT = {
 MODULE_CATEGORIES = ("races", "classes", "synergies")
 MODULE_INTERVAL = 4
 MODULE_ROOT = Path(__file__).resolve().parent
-MODULE_DB_PATH = MODULE_ROOT / "db" / "heros.sqlite3"
+MODULE_DB_PATH = MODULE_ROOT.parent / "data" / "heros.sqlite3"
 MODULE_MANIFEST = "hero_module_versions"
 MODULE_PAUSED_TEXT = "Игра временно приостановлена: недоступна сохранённая версия модуля."
 _module_lock = RLock()
@@ -1048,10 +1048,10 @@ def synergy_call(player, event, *args, default=None, **kwargs):
 def category_emoji(race_key):
     return RACES.get(race_key, NEUTRAL_RACE).emoji
 
-def candidate_synergy(race, kind, user_id=None, *, selected=None, player=None):
+def candidate_synergies(race, kind, user_id=None, *, selected=None, player=None):
     identity = player if player is not None else {"race_key": race, "class_key": kind, "id": user_id}
     if not race or not kind or race_module(identity, race) is None or class_module(identity, kind) is None:
-        return None
+        return []
     candidates = []
     for module in synergy_sources(identity).values():
         if getattr(module, "TRANSFORMATION", False) or (module.RACE, module.CLASS) != (race, kind):
@@ -1059,9 +1059,11 @@ def candidate_synergy(race, kind, user_id=None, *, selected=None, player=None):
         if hasattr(module, "available") and not (user_id is None and selected == module.KEY) and not module.available(user_id):
             continue
         candidates.append(module)
-    if selected:
-        return next((m for m in candidates if m.KEY == selected), None)
-    return min(candidates, key=lambda m: (getattr(m, "ORDER", 100), m.KEY), default=None)
+    return sorted(candidates, key=lambda m: (getattr(m, "ORDER", 100), m.KEY))
+
+def candidate_synergy(race, kind, user_id=None, *, selected=None, player=None):
+    candidates = candidate_synergies(race, kind, user_id, selected=selected, player=player)
+    return next((m for m in candidates if not selected or m.KEY == selected), None)
 
 def synergy_catalog_key(race, kind, synergy):
     return synergy.CATALOG_KEY
@@ -2062,7 +2064,7 @@ def finish_turn(ctx, targets):
             if amount := synergy_call(player, "heal_allies", player, game["players"], number - 1, default=0):
                 report["paladin_heal"] = amount
 
-            if target["natural_roll"] >= 5 and apply_samurai_bleed(player, game, number, report):
+            if target["natural_roll"] == 6 and apply_samurai_bleed(player, game, number, report):
                 debt = ctx["load_buff"]("buff_1")
                 if debt:
                     gained = debt.add_debt(game)

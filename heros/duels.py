@@ -202,7 +202,8 @@ def command_duel(message):
     user = _person(message)
     if user is None or message.chat.type not in ("group", "supergroup"):
         return
-    location = {"chat_id": message.chat.id, "thread_id": _thread(message)}
+    location = {"chat_id": message.chat.id, "thread_id": _thread(message),
+                "chat_title": getattr(message.chat, "title", None)}
     with GAME_LOCK:
         existing = _find_game(user.id)
         if existing:
@@ -246,6 +247,41 @@ def _close_keyboard(game):
         _bot.edit_message_reply_markup(chat_id=game["chat_id"], message_id=game["message_id"], reply_markup=None)
     except (ApiException, RequestException):
         pass
+
+def _retire_panel(game):
+    """Запоминаем старую панель до успешной публикации следующей."""
+    if (mid := game.get("message_id")) is not None:
+        pending = game.setdefault("previous_panels", [])
+        if mid not in pending:
+            pending.append(mid)
+    game["message_id"] = None
+
+
+def _delete_previous_panels(game):
+    """Удаляем только устаревшие панели самого бота, не сообщения игроков."""
+    remaining = []
+    failure = None
+    for mid in game.get("previous_panels", []):
+        if mid == game.get("message_id"):
+            continue
+        try:
+            _bot.delete_message(game["chat_id"], mid)
+        except ApiTelegramException as error:
+            if error.error_code in (400, 403):
+                # Telegram ограничивает удаление старых сообщений.
+                _close_keyboard({**game, "message_id": mid})
+            else:
+                remaining.append(mid)
+                failure = error
+        except (ApiException, RequestException) as error:
+            remaining.append(mid)
+            failure = error
+    if remaining:
+        game["previous_panels"] = remaining
+    else:
+        game.pop("previous_panels", None)
+    return failure
+
 
 def _round_lines(item, players):
     lines = [f'<b>Раунд {item["number"]}</b>']
@@ -303,9 +339,9 @@ def _retry_publication(game_id, kind, error):
                         _clear_publish_retry(game_id, kind)
                 else:
                     with closing(sqlite3.connect(profiles.DB_PATH, timeout=15)) as db:
-                        row = db.execute("SELECT payload FROM duel_results WHERE game_id=? AND published=0", (game_id,)).fetchone()
-                    if row:
-                        _publish_result(json.loads(row[0]))
+                        row = db.execute("SELECT payload, published FROM duel_results WHERE game_id=?", (game_id,)).fetchone()
+                    if row and (not row[1] or json.loads(row[0]).get("previous_panels")):
+                        _publish_result(json.loads(row[0]), published=bool(row[1]))
                     else:
                         _clear_publish_retry(game_id, kind)
         timer = threading.Timer(delay, retry)
@@ -330,16 +366,28 @@ def _publish_round(game):
         if game.get("message_id") is not None:
             try:
                 _edit(game, text, keyboard)
+                if game.get("previous_panels"):
+                    failure = _delete_previous_panels(game)
+                    save_session(game)
+                    if failure and _retry_publication(key, "round", failure):
+                        return
                 _clear_publish_retry(key, "round")
                 return
             except ApiTelegramException as error:
                 if error.error_code != 400:
                     raise
-                _close_keyboard(game)
-                game["message_id"] = None
+                _retire_panel(game)
+                if not save_session(game):
+                    return
         sent = _send(game, text, keyboard)
         game["message_id"] = sent.message_id
-        save_session(game)
+        if not save_session(game):
+            return
+        if game.get("previous_panels"):
+            failure = _delete_previous_panels(game)
+            save_session(game)
+            if failure and _retry_publication(key, "round", failure):
+                return
         _clear_publish_retry(key, "round")
     except (ApiException, RequestException) as error:
         if not _retry_publication(key, "round", error):
@@ -352,6 +400,7 @@ def _finish(game, winner_id=None, *, winner_side=None, draw=False, reason=None):
         return
     game = deepcopy(game)
     game.pop("cancel_by", None)
+    _retire_panel(game)
     if reason:
         game["end_reason"] = reason
     game.update(status="finished" if winner_id is not None or winner_side is not None or draw else "cancelled",
@@ -425,7 +474,8 @@ def _membership_callback(call, original, action):
                     _finish(game, winner_side=next(iter(alive), None), draw=not alive)
                     answer(call.id, 'Ты покинул битву.')
                     return
-        game.update(turn=None, rolls={}, roll_due={}, hp_messages=[], message_id=None, status='active',
+        _retire_panel(game)
+        game.update(turn=None, rolls={}, roll_due={}, hp_messages=[], status='active',
                     fight_step=game.get('fight_step', 0) + 1)
     for remaining in game['players']:
         if heros.race_property(remaining, 'ADJUST_MANA', False):
@@ -435,7 +485,6 @@ def _membership_callback(call, original, action):
         return
     if affected:
         _clear_pending_turn(game['id'])
-        _close_keyboard(original)
         for mid in original.get('hp_messages', []):
             _close_keyboard({**original, 'message_id': mid})
     else:
@@ -444,6 +493,21 @@ def _membership_callback(call, original, action):
                 PENDING_INLINE.pop(token, None)
     answer(call.id, 'Ты покинул битву.')
     _publish_round(game)
+
+def info_membership(call, game_id, action):
+    """Удалённое управление своей дуэлью из личного чата."""
+    message = getattr(call, "message", None)
+    uid = call.from_user.id
+    with GAME_LOCK:
+        game = GAME_SESSIONS.get(game_id)
+        if (not message or message.chat.type != "private" or message.chat.id != uid
+                or not game or action not in ("stop", "leave")):
+            _ui.answer_about_callback(call.id, "Игра недоступна.")
+            return
+        if not heros.game_modules_ready(game):
+            _ui.answer_about_callback(call.id, heros.MODULE_PAUSED_TEXT, show_alert=True)
+            return
+        _membership_callback(call, game, action)
 
 def _result_text(game, page=None):
     if game["type"] == "fight":
@@ -478,21 +542,24 @@ def _result_keyboard(game, page=None):
     rows.append((("К итогу", "result"),))
     return _keyboard(game["id"], *rows)
 
-def _publish_result(game):
+def _publish_result(game, *, published=False):
     try:
-        keyboard = _result_keyboard(game)
-        if game.get("message_id") is not None:
-            try:
-                _edit(game, _result_text(game), keyboard)
-            except ApiTelegramException as error:
-                if error.error_code != 400:
-                    raise
-                game["message_id"] = None
-        if game.get("message_id") is None:
-            game["message_id"] = _send(game, _result_text(game), keyboard).message_id
-        with closing(sqlite3.connect(profiles.DB_PATH, timeout=15)) as db, db:
-            db.execute("UPDATE duel_results SET payload=?, published=1 WHERE game_id=?",
-                       (json.dumps(game, ensure_ascii=False), game["id"]))
+        if not published:
+            # Старые неопубликованные результаты также получают новое сообщение.
+            _retire_panel(game)
+            game["message_id"] = _send(game, _result_text(game), _result_keyboard(game)).message_id
+            with closing(sqlite3.connect(profiles.DB_PATH, timeout=15)) as db, db:
+                db.execute("UPDATE duel_results SET payload=?, published=1 WHERE game_id=?",
+                           (json.dumps(game, ensure_ascii=False), game["id"]))
+        if game.get("previous_panels"):
+            failure = _delete_previous_panels(game)
+            with closing(sqlite3.connect(profiles.DB_PATH, timeout=15)) as db, db:
+                db.execute("UPDATE duel_results SET payload=? WHERE game_id=?",
+                           (json.dumps(game, ensure_ascii=False), game["id"]))
+            if failure and _retry_publication(game["id"], "result", failure):
+                return
+        for mid in game.get("hp_messages", []):
+            _close_keyboard({**game, "message_id": mid})
         _clear_publish_retry(game["id"], "result")
     except (ApiException, RequestException) as error:
         if not _retry_publication(game["id"], "result", error):
@@ -541,6 +608,7 @@ def callback(call):
                 return
             _refresh()
             game = {k: invite[k] for k in ("id", "type", "chat_id", "thread_id")}
+            game["chat_title"] = invite.get("chat_title")
             game.update(message_id=None, players=[_player(u, i) for i, u in enumerate(invite["users"], 1)],
                         status="active", round_number=1, rolls={}, round_history=[], starter_id=first["id"],
                         roll_due={}, chat_instance=getattr(call, "chat_instance", None))
@@ -626,10 +694,9 @@ def _resolve_round(game):
     if winner is not None:
         _finish(game, winner)
         return
-    old = dict(game)
-    game.update(status="active", round_number=game["round_number"]+1, rolls={}, roll_due={}, message_id=None)
+    _retire_panel(game)
+    game.update(status="active", round_number=game["round_number"]+1, rolls={}, roll_due={})
     if save_session(game):
-        _close_keyboard(old)
         _refresh()
         _publish_round(game)
 
@@ -728,9 +795,11 @@ def resume_games():
             for uid in game.get("rolls", {}):
                 _schedule_roll(game, uid)
         with closing(sqlite3.connect(profiles.DB_PATH, timeout=15)) as db:
-            pending = db.execute("SELECT payload FROM duel_results WHERE published=0").fetchall()
-        for (payload,) in pending:
-            _publish_result(json.loads(payload))
+            pending = db.execute("SELECT payload, published FROM duel_results WHERE published=0 OR (published=1 AND instr(payload, ?) > 0)", ('"previous_panels"',)).fetchall()
+        for payload, published in pending:
+            result = json.loads(payload)
+            if not published or result.get("previous_panels"):
+                _publish_result(result, published=bool(published))
 
 # ==================== БОЕВЫЕ ДУЭЛИ ====================
 def _hero(game, uid):
@@ -1451,7 +1520,7 @@ def _resolve_fight(game):
             if actual or mana_damage:
                 if heros.synergy_property(winner, "PROTECTS_ALLIES", False):
                     rec['report']['paladin_heal'] = heros.synergy_call(winner, "heal_allies", winner, _team(game, winner, alive=True), number - 1, default=0)
-                if raw[wid] >= 5 and heros.is_samurai(winner):
+                if raw[wid] == 6 and heros.is_samurai(winner):
                     recipient = _hero(game, events[0][0]) if events else loser
                     heros.apply_samurai_bleed(winner, recipient, number, rec['report'])
             heros.resolve_hidden_blades(ctx, winner)
@@ -1662,12 +1731,12 @@ def _advance_fight(game, next_actor, *, completed):
         _finish(game, winner_side=next(iter(alive), None), draw=not alive)
         return
     old = dict(game)
+    _retire_panel(game)
     game.update(status='active', round_number=game['round_number'] + int(completed),
                 fight_step=game.get('fight_step', 0) + 1,
-                turn=None, rolls={}, roll_due={}, message_id=None, hp_messages=[], actor_id=next_actor)
+                turn=None, rolls={}, roll_due={}, hp_messages=[], actor_id=next_actor)
     _clear_pending_turn(game['id'])
     if save_session(game):
-        _close_keyboard(old)
         for mid in old.get('hp_messages', []):
             _close_keyboard({**old, 'message_id': mid})
         _refresh()

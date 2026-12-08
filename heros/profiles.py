@@ -52,27 +52,11 @@ class Profile:
                 "synergy_key": self.synergy_key}
 
 # ==================== ХРАНЕНИЕ ПРОФИЛЕЙ ====================
-DB_PATH = Path(__file__).resolve().parent / "db" / "heros.sqlite3"
+DB_PATH = Path(__file__).resolve().parent.parent / "data" / "heros.sqlite3"
 
 def init_storage(legacy_db_path=None):
     """Создаёт общую БД героев и один раз копирует старые анкеты."""
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    # Перенос всей старой БД вместе с зафиксированными данными WAL.
-    # Исходник остаётся резервной копией; существующую новую БД не заменяем.
-    previous = DB_PATH.parent.parent / DB_PATH.name
-    if previous.is_file() and not DB_PATH.exists():
-        temporary = DB_PATH.with_suffix(".migration.tmp")
-        temporary.unlink(missing_ok=True)
-        try:
-            with closing(sqlite3.connect(previous.as_uri() + "?mode=ro", uri=True, timeout=15)) as source:
-                with closing(sqlite3.connect(temporary, timeout=15)) as destination:
-                    source.backup(destination)
-                    if destination.execute("PRAGMA quick_check").fetchone() != ("ok",):
-                        raise sqlite3.DatabaseError("Не удалось проверить копию базы героев")
-                    destination.execute("PRAGMA journal_mode=DELETE")
-            temporary.replace(DB_PATH)
-        finally:
-            temporary.unlink(missing_ok=True)
     with closing(sqlite3.connect(DB_PATH, timeout=15)) as db, db:
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("BEGIN IMMEDIATE")
@@ -149,30 +133,33 @@ def _save_choice(user_id, page, key):
         race, kind = row or (heros.DEFAULT_RACE, heros.DEFAULT_CLASS)
         race = key if page == "rasa" else race
         kind = key if page == "class" else kind
-        synergy = heros.candidate_synergy(race, kind, user_id) if (heros.race_module({"race_key": race, "id": user_id}) and heros.class_module({"class_key": kind, "id": user_id})) else None
-        if synergy and not heros.fields("Синергии").get(heros.synergy_catalog_key(race, kind, synergy)):
-            synergy = None
-        pending = "pending:" + synergy.thumbnail_key if synergy else ""
+        synergies = [module for module in heros.candidate_synergies(race, kind, user_id)
+                     if heros.fields("Синергии").get(heros.synergy_catalog_key(race, kind, module))]
+        pending = "pending:" + ",".join(module.thumbnail_key for module in synergies) if synergies else ""
         db.execute("""
             INSERT INTO opponent_profiles (user_id, race_key, class_key, synergy_key)
             VALUES (?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET race_key=excluded.race_key,
                 class_key=excluded.class_key, synergy_key=excluded.synergy_key
         """, (user_id, race, kind, pending))
-    return Profile(race, kind), synergy
+    return Profile(race, kind), synergies
 
 
 def _save_path(user_id, race, kind, key, accept):
     with heros._module_lock, closing(sqlite3.connect(DB_PATH, timeout=15)) as db, db:
-        synergy = heros.candidate_synergy(race, kind, user_id, selected=key)
-        if (not synergy or key != synergy.thumbnail_key
-                or heros.race_module({"race_key": race, "id": user_id}) is None
-                or heros.class_module({"class_key": kind, "id": user_id}) is None
-                or (accept and not heros.fields("Синергии").get(heros.synergy_catalog_key(race, kind, synergy)))):
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT synergy_key FROM opponent_profiles WHERE user_id=? AND race_key=? AND class_key=?", (user_id, race, kind)).fetchone()
+        pending = row[0] if row else None
+        if not pending or not pending.startswith("pending:") or key not in pending.removeprefix("pending:").split(","):
             return False
+        if accept:
+            synergy = heros.candidate_synergy(race, kind, user_id, selected=key)
+            if (not synergy or key != synergy.thumbnail_key
+                    or not heros.fields("Синергии").get(heros.synergy_catalog_key(race, kind, synergy))):
+                return False
         cursor = db.execute("""UPDATE opponent_profiles SET synergy_key=?
             WHERE user_id=? AND race_key=? AND class_key=? AND synergy_key=?""",
-            (key if accept else "", user_id, race, kind, "pending:" + key))
+            (key if accept else "", user_id, race, kind, pending))
         return cursor.rowcount == 1
 
 
@@ -439,15 +426,17 @@ def _show_choices(profile, page, user_id=None):
         lines.append("Нет доступных вариантов.")
     return "\n\n".join(lines), keyboard
 
-def _show_path(profile, synergy):
-    key = heros.synergy_catalog_key(profile.race_key, profile.class_key, synergy)
-    name = f"{synergy.emoji} {heros.option_name('Синергии', key)}"
+def _show_path(profile, synergies):
     text = ("<b>Выбор пути</b>\n\n"
-            f"👁️‍🗨️ХХХ: Ну надо же. Кажется, вам доступен иной путь развития персонажа – {escape(name)}! "
-            "Однако не каждому подвластен исход приключения. Останетесь ли вы на прежнем пути или пойдёте иной тропой - ваш выбор...")
+            "👁️‍🗨️ХХХ: Ну надо же. Кажется, вам доступны иные пути развития персонажа! "
+            "Останетесь ли вы на прежнем пути или пойдёте иной тропой - ваш выбор...")
     keyboard = types.InlineKeyboardMarkup()
-    data = f"profile:path:{profile.race_key}:{profile.class_key}:{synergy.thumbnail_key}"
-    keyboard.row(types.InlineKeyboardButton(name, callback_data=f"{data}:yes"))
+    for synergy in synergies:
+        key = heros.synergy_catalog_key(profile.race_key, profile.class_key, synergy)
+        name = f"{synergy.emoji} {heros.option_name('Синергии', key)}"
+        data = f"profile:path:{profile.race_key}:{profile.class_key}:{synergy.thumbnail_key}"
+        keyboard.row(types.InlineKeyboardButton(name, callback_data=f"{data}:yes"))
+    data = f"profile:path:{profile.race_key}:{profile.class_key}:{synergies[0].thumbnail_key}"
     keyboard.row(types.InlineKeyboardButton("Остаться на этом пути", callback_data=f"{data}:no"))
     return text, keyboard
 
@@ -492,7 +481,7 @@ def register(bot, show_page, answer_callback, active_hero=None, *, refresh_resou
         descriptions = heros.fields("Эффекты", "Описания")
         lines = ["<b>Эффекты</b>"]
         for key, name in names.items():
-            if name and key not in ("geo", "crystallization"):
+            if name and key not in ("geo", "crystallization", "kitsune_discord"):
                 body = descriptions.get(key) or "Описание пока не добавлено."
                 lines.append(_expandable_description(f"<b>{escape(heros.effect_title(key))}</b>\n{body}"))
         if len(lines) == 1:
@@ -540,12 +529,12 @@ def register(bot, show_page, answer_callback, active_hero=None, *, refresh_resou
             page = "me"
             notice = "Выбор сохранён."
         elif selects_option:
-            profile, synergy = _save_choice(message.chat.id, page, choice[0])
+            profile, synergies = _save_choice(message.chat.id, page, choice[0])
             if profile is None:
                 answer_callback(call.id, "Этот вариант недоступен.", show_alert=True)
                 return
-            if synergy:
-                path = _show_path(profile, synergy)
+            if synergies:
+                path = _show_path(profile, synergies)
             notice = "Выбор сохранён."
 
         if not answer_callback(call.id, notice):

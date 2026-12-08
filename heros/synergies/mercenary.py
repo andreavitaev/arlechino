@@ -41,7 +41,7 @@ def actions(player, actions):
 LEGACY_DEFAULT = False
 
 def available(user_id, *, selected=None):
-    return (user_id is None and selected == KEY) or (user_id is not None and user_id != h.OWNER_ID)
+    return user_id is not None or selected == KEY
 
 def card_lines_0(data):
     lines = []

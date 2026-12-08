@@ -59,7 +59,8 @@ ROOT_DIR = Path(__file__).resolve().parent
 # ==================== КОНТРОЛЬ МОДУЛЕЙ И ТЕХНИЧЕСКИЙ РЕМОНТ ====================
 # Основной процесс не загружает игровые модули и не держит игровые объекты.
 # Рабочий процесс можно заменить, сохранив зафиксированные SQLite-сессии.
-RUNTIME_DB = ROOT_DIR / "runtime_state.sqlite3"
+DATA_DIR = ROOT_DIR / "data"
+RUNTIME_DB = DATA_DIR / "runtime_state.sqlite3"
 RUNTIME_WORKER = "--runtime-worker" in sys.argv
 RUNTIME_REQUIRED = {
     "heros/heros.py", "heros/profiles.py", "heros/duels.py",
@@ -78,6 +79,45 @@ def runtime_db():
 
 
 def init_runtime_storage():
+    # Переносим базы до запуска игрового процесса. Существующие базы в data
+    # имеют приоритет; SQLite backup включает зафиксированные записи WAL.
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    character_dir = ROOT_DIR / "characters" / "arlekhino"
+    migrations = {
+        "runtime_state.sqlite3": (ROOT_DIR / "runtime_state.sqlite3",),
+        "heros.sqlite3": (ROOT_DIR / "heros" / "db" / "heros.sqlite3",
+                          ROOT_DIR / "heros" / "heros.sqlite3"),
+        "arlechino.sqlite3": (character_dir / "resources" / "db" / "arlechino.sqlite3",
+                              character_dir / "data" / "db" / "arlechino.sqlite3"),
+    }
+    for name, candidates in migrations.items():
+        destination = DATA_DIR / name
+        if destination.exists():
+            continue
+        source = next((path for path in candidates if path.is_file()), None)
+        if source is None:
+            continue
+        temporary = destination.with_suffix(".migration.tmp")
+        temporary.unlink(missing_ok=True)
+        try:
+            with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=15)) as old:
+                with closing(sqlite3.connect(temporary, timeout=15)) as new:
+                    old.backup(new)
+                    if new.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                        raise sqlite3.DatabaseError(f"Не удалось проверить копию {name}")
+                    new.execute("PRAGMA journal_mode=DELETE")
+            if not destination.exists():
+                temporary.replace(destination)
+            print(f"База {name} перенесена в data.")
+        finally:
+            temporary.unlink(missing_ok=True)
+    phase_file = DATA_DIR / "channel_phase.json"
+    if not phase_file.exists():
+        for folder in ("resources", "data"):
+            source = character_dir / folder / "db" / phase_file.name
+            if source.is_file():
+                phase_file.write_bytes(source.read_bytes())
+                break
     with closing(runtime_db()) as db, db:
         db.execute("CREATE TABLE IF NOT EXISTS runtime_control (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS runtime_modules (path TEXT PRIMARY KEY, digest TEXT, status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '')")
@@ -242,8 +282,7 @@ def runtime_send_log(bot, text, *, is_error=False):
 
 def runtime_sessions():
     """Читает только зафиксированные сессии; не изменяет игровые базы."""
-    paths = [ROOT_DIR / "heros" / "db" / "heros.sqlite3"]
-    paths.extend((ROOT_DIR / "characters").glob("*/resources/db/*.sqlite3"))
+    paths = [DATA_DIR / "heros.sqlite3", DATA_DIR / "arlechino.sqlite3"]
     sessions = []
     for path in paths:
         if not path.is_file():
@@ -432,7 +471,7 @@ def runtime_supervisor():
                             runtime_request_restart(service)
                         elif message and message.from_user and message.from_user.id == OWNER_ID and (message.text or "").split(" ", 1)[0].split("@", 1)[0] == "/modules":
                             runtime_send_log(service, runtime_report())
-                        elif message and (message.text or "").split(" ", 1)[0].split("@", 1)[0] in ("/start", "/help", "/fight", "/check", "/duel", "/hp", "/me", "/rasa", "/class", "/effects", "/about", "/stat"):
+                        elif message and (message.text or "").split(" ", 1)[0].split("@", 1)[0] in ("/start", "/help", "/fight", "/check", "/duel", "/hp", "/me", "/rasa", "/class", "/effects", "/about", "/stat", "/info"):
                             service.send_message(message.chat.id, MAINTENANCE_TEXT, message_thread_id=getattr(message, "message_thread_id", None))
                         elif call:
                             service.answer_callback_query(call.id, "Технический ремонт. Действия приостановлены.", show_alert=True)
@@ -1599,11 +1638,12 @@ class TelegramUI:
             return self.show_about_page(chat_id, message_id, text, keyboard, images, current_media)
 
 # ==================== ОБЩИЕ КОМАНДЫ TELEGRAM ====================
-def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=False, game_characters=None, refresh_resources=None, duels=None, profiles=None):
+def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=False, game_characters=None, refresh_resources=None, duels=None, profiles=None, session_lock=None):
     """Регистрирует общие команды один раз для всего бота."""
     game_characters = game_characters or {}
     pending_selection = {}
     selection_lock = threading.Lock()
+    session_lock = session_lock or threading.RLock()
 
     def send_help(chat_id, message_id=None):
         text = (
@@ -1623,6 +1663,8 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
             )
         if profiles:
             text += "\n/stat — статистика героя"
+        if duels or game_characters:
+            text += "\n/info — текущие игры, переход к сообщению, выход или завершение"
         if game_characters or duels or profiles:
             text += "\n\n<b>В группах и темах:</b>"
             if profiles:
@@ -2033,6 +2075,93 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
                 message_thread_id=thread_id
             )
 
+    # ===== АКТИВНЫЕ ИГРЫ В ЛИЧНОМ ЧАТЕ =====
+    def info_games(uid):
+        """Список только доступных пользователю игр; вызывается под общей блокировкой."""
+        items = [("duel", duels, game) for game in duels.GAME_SESSIONS.values()] if duels else []
+        items += [("character", module, module.GAME_SESSION) for module in game_characters.values()
+                  if module.GAME_SESSION is not None]
+        return [(source, module, game) for source, module, game in items
+                if uid == OWNER_ID or uid == game.get("starter_id")
+                or any(p["id"] == uid for p in game.get("players", []))]
+
+    def info_card(uid, source, game):
+        kind = game["type"]
+        title = ("Дуэль — битва" if kind == "fight" else "Дуэль — проверка") if source == "duel" else ("Битва" if kind == "fight" else "Проверка")
+        cid, mid = game["chat_id"], game.get("message_id")
+        chat_title = game.get("chat_title") or f"Чат {cid}"
+        username = None
+        # У старых игр название могло не сохраняться; для обычной группы
+        # ссылка возможна только при наличии публичного имени чата.
+        if not game.get("chat_title") or not str(cid).startswith("-100"):
+            try:
+                chat = bot.get_chat(cid)
+                chat_title = chat.title or chat_title
+                username = getattr(chat, "username", None)
+            except (ApiException, RequestException):
+                pass
+        url = None
+        if mid and str(cid).startswith("-100") and str(cid)[4:].isdigit():
+            url = f"https://t.me/c/{str(cid)[4:]}/{mid}"
+        elif mid and username and re.fullmatch(r"[A-Za-z0-9_]+", username):
+            url = f"https://t.me/{username}/{mid}"
+        chat_label = f'<a href="{url}">{escape(chat_title)}</a>' if url else escape(chat_title)
+        text = f'<b>{title}</b>\nID: <code>#{escape(game["id"])}</code>\nЧат: {chat_label}'
+        if not url:
+            text += "\nСсылка на текущее сообщение пока недоступна."
+        keyboard = types.InlineKeyboardMarkup()
+        can_end = uid == OWNER_ID or uid == game.get("starter_id")
+        if can_end:
+            label = "Завершить дуэль" if source == "duel" else "Завершить бой" if kind == "fight" else "Завершить проверку"
+            keyboard.row(types.InlineKeyboardButton(label, callback_data=f'info:{game["id"]}:cancel'))
+        else:
+            label = "Покинуть дуэль" if source == "duel" else "Покинуть бой" if kind == "fight" else "Покинуть проверку"
+            keyboard.row(types.InlineKeyboardButton(label, callback_data=f'info:{game["id"]}:leave'))
+        return text, keyboard
+
+    def command_info(message):
+        uid = message.from_user.id
+        with session_lock:
+            games = [(source, dict(game)) for source, _, game in info_games(uid)]
+        if not games:
+            bot.send_message(uid, "Нет активных игр.")
+            return
+        for source, game in games:
+            text, keyboard = info_card(uid, source, game)
+            bot.send_message(uid, text, reply_markup=keyboard)
+
+    def callback_info(call):
+        message = getattr(call, "message", None)
+        uid = call.from_user.id
+        parts = call.data.split(":")
+        if (not message or message.chat.type != "private" or message.chat.id != uid
+                or len(parts) != 3 or parts[2] not in ("cancel", "leave")):
+            ui.answer_about_callback(call.id, "Действие недоступно.")
+            return
+        _, game_id, action = parts
+        with session_lock:
+            match = next((item for item in info_games(uid) if item[2]["id"] == game_id), None)
+            if not match:
+                ui.answer_about_callback(call.id, "Игра уже завершена или недоступна.")
+            else:
+                source, module, game = match
+                can_end = uid == OWNER_ID or uid == game.get("starter_id")
+                if (action == "cancel") != can_end:
+                    ui.answer_about_callback(call.id, "Действие недоступно.", show_alert=True)
+                    return
+                if source == "duel":
+                    module.info_membership(call, game_id, "stop" if can_end else "leave")
+                elif game["type"] == "fight":
+                    module.callback_fight(call, remote_game_id=game_id)
+                else:
+                    module.callback_check(call, remote_game_id=game_id)
+            remaining = next((dict(game) for _, _, game in info_games(uid) if game["id"] == game_id), None)
+        if remaining is None:
+            try:
+                bot.edit_message_text("Игра больше не активна для тебя.", chat_id=uid, message_id=message.message_id, reply_markup=None)
+            except (ApiException, RequestException):
+                pass
+
     def command_modules(message):
         if message.from_user and message.from_user.id == OWNER_ID:
             owner_notice(runtime_report())
@@ -2054,6 +2183,9 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
         bot.message_handler(commands=['fight', 'check'], chat_types=['group', 'supergroup'])(command_game)
     if game_characters or duels:
         bot.message_handler(commands=['hp'], chat_types=['group', 'supergroup'])(command_hp)
+    if duels or game_characters:
+        bot.message_handler(commands=["info"], chat_types=["private"])(command_info)
+        bot.callback_query_handler(func=lambda call: bool(call.data) and call.data.startswith("info:"))(callback_info)
     if duels:
         bot.message_handler(commands=["duel"], chat_types=["group", "supergroup"])(duels.command_duel)
     if profiles:
@@ -2287,7 +2419,7 @@ def main():
 
     if heros is not None and profiles is not None:
         heros.configure_catalog(ui.parse_categories, ui.read_catalog_text, OWNER_ID)
-        legacy_db = ROOT_DIR / "characters" / "arlekhino" / "resources" / "db" / "arlechino.sqlite3"
+        legacy_db = DATA_DIR / "arlechino.sqlite3"
         try:
             profiles.init_storage(legacy_db_path=legacy_db)
             heros.init_hero_modules(notice=owner_notice)
@@ -2431,6 +2563,7 @@ def main():
         bot, ui, read_start=read_start, characters=characters,
         heroes_enabled=heroes_enabled, game_characters=game_characters,
         refresh_resources=reload_between_games, duels=duels, profiles=profiles if heroes_enabled else None,
+        session_lock=session_lock,
     )
     register_character_events(bot, characters, game_characters, session_lock, reload_between_games, duels=duels)
     if heroes_enabled:

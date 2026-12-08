@@ -35,7 +35,7 @@ ABOUT_PREFIX = "about:" + blake2s(__package__.encode(), digest_size=4).hexdigest
 BASE_DIR = Path(__file__).resolve().parent
 
 TEXT_DIR = BASE_DIR / "resources" / "text"
-DB_PATH = BASE_DIR / "resources" / "db" / "arlechino.sqlite3"
+DB_PATH = BASE_DIR.parent.parent / "data" / "arlechino.sqlite3"
 
 # ==================== ИГРОВОЕ СОСТОЯНИЕ ====================
 MAX_CHECK_PLAYERS = 4 # Максимальное количество игроков в одной проверке
@@ -1619,6 +1619,7 @@ def command_check(message):
             "type": "check",
             "status": "waiting_skill",
             "chat_id": message.chat.id,
+            "chat_title": getattr(message.chat, "title", None),
             "thread_id": thread_id,
             "starter_id": None if owner_channel else user.id,
             "message_id": None,
@@ -1668,7 +1669,7 @@ def command_check(message):
                 hero_combat.release_game_modules(game["id"])
 
 # ===== КНОПКИ СОЦИАЛЬНЫХ ПРОВЕРОК =====
-def callback_check(call):
+def callback_check(call, *, remote_game_id=None):
     global GAME_SESSION
 
     if not call.message:
@@ -1687,8 +1688,16 @@ def callback_check(call):
         if (
             game is None
             or game["type"] != "check"
-            or game["chat_id"] != call.message.chat.id
-            or game["message_id"] != call.message.message_id
+            or (remote_game_id is None and (
+                game["chat_id"] != call.message.chat.id
+                or game["message_id"] != call.message.message_id
+            ))
+            or (remote_game_id is not None and (
+                game["id"] != remote_game_id
+                or call.message.chat.type != "private"
+                or call.message.chat.id != user_id
+                or action not in ("leave", "cancel")
+            ))
         ):
             bot.answer_callback_query(
                 call.id,
@@ -1696,7 +1705,7 @@ def callback_check(call):
             )
             return
 
-        if not game.get("chat_instance") and call.chat_instance:
+        if remote_game_id is None and not game.get("chat_instance") and call.chat_instance:
             game["chat_instance"] = call.chat_instance
             save_game_session()
 
@@ -4875,6 +4884,7 @@ def command_fight(message):
             "status": "waiting_start",
             "phase": 1,
             "chat_id": message.chat.id,
+            "chat_title": getattr(message.chat, "title", None),
             "thread_id": thread_id,
             "starter_id": (
                 None if owner_channel else message.from_user.id
@@ -4964,7 +4974,7 @@ def command_hp(message):
 
         save_game_session()
 
-def callback_fight(call):
+def callback_fight(call, *, remote_game_id=None):
     global GAME_SESSION
 
     inline_id = getattr(call, "inline_message_id", None)
@@ -4975,7 +4985,7 @@ def callback_fight(call):
         return
 
     parts = call.data.split(":")
-    action = parts[1] if len(parts) > 1 else ""
+    action = parts[-1] if remote_game_id is not None else parts[1] if len(parts) > 1 else ""
 
     with GAME_LOCK:
         game = GAME_SESSION
@@ -4986,20 +4996,27 @@ def callback_fight(call):
         if (
             not game
             or game["type"] != "fight"
-            or (
+            or (remote_game_id is not None and (
+                game["id"] != remote_game_id
+                or inline_id or not message
+                or message.chat.type != "private"
+                or message.chat.id != call.from_user.id
+                or action not in ("leave", "cancel")
+            ))
+            or (remote_game_id is None and (
                 inline_id and (
                     inline_id not in game["hp_inline_messages"]
                     or call.chat_instance != game.get("chat_instance")
                 )
-            )
-            or (
+            ))
+            or (remote_game_id is None and (
                 not inline_id and (
                     game["chat_id"] != message.chat.id
                     or message.message_id not in (
                         [game["message_id"]] + game["hp_messages"]
                     )
                 )
-            )
+            ))
         ):
             bot.answer_callback_query(
                 call.id,
@@ -5007,7 +5024,7 @@ def callback_fight(call):
             )
             return
     
-        if not inline_id and not game.get("chat_instance"):
+        if remote_game_id is None and not inline_id and not game.get("chat_instance"):
             game["chat_instance"] = call.chat_instance
             save_game_session()
 
