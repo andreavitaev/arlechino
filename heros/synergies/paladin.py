@@ -25,7 +25,7 @@ ACTION_DESCRIPTIONS = {
 }
 
 def actions(player, actions):
-    return tuple(replace(action, power=(5, 8, 11), catalog_key="paladin_blade", media_key="paladin_blade")
+    return tuple(replace(action, power=(5, 8, 11), cost=8, catalog_key="paladin_blade", media_key="paladin_blade")
                  if action.key == "blade" else action for action in actions)
 
 # ==================== ИГРОВЫЕ СООБЩЕНИЯ ====================
