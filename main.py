@@ -1914,7 +1914,7 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
         )
         if heroes_enabled:
             text += (
-                "\n                            <b>Для вас:</b>\n"
+                "\n<b>Для вас:</b>\n"
                 "/me — ваш персонаж/анкета героя\n"
                 "/rasa — выбрать расу герою\n"
                 "/class — выбрать класс герою\n"
@@ -1925,7 +1925,13 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
         if duels or game_characters:
             text += "\n/info — текущие игры, переход к сообщению, выход или завершение"
         if group:
-            text = "<u>👁️‍🗨️ХХХ: Чем я могу быть вам полезен?</u>\n\n<b>В группах и темах:</b>\n/help — список команд"
+            text = (
+                "<u>👁️‍🗨️ХХХ: Чем я могу быть вам полезен?</u>"
+                "\n<b>Разработчик:</b>\n"
+                "↳ Если спросить бота, кто такие герои (<code>герой это?</code>, <code>герои?</code>, <code>кто такие герои?</code>), бот ответит вам цитатой.\n"
+                "↳ Если спросить бота про баланс (<code>баланс?</code>, <code>где баланс?</code>), бот прямо ответит, что с ним\n"
+                "\n<b>В группах и темах:</b>\n/help — список команд"
+                )
             if profiles:
                 text += "\n/me — анкета героя\n/stat — статистика героя"
             if owner_present:
@@ -2452,7 +2458,7 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
 
     def joke_trigger(message):
         return (message.text or "").strip().casefold() in (
-            "герой это?", "кто такие герои?", "баланс?", "где баланс?")
+            "герой это?", "герои?", "кто такие герои?", "баланс?", "где баланс?")
 
     def command_joke(message):
         query = message.text.strip().casefold()
