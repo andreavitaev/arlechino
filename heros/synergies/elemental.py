@@ -33,16 +33,9 @@ def elemental_split_damage(player, damage):
     return damage - mana_loss, mana_loss
 
 def elemental_geo(player, opponent, number, report, *, dealt=False, received=False, blocked=False):
-    """Гео привязано к наложившему его Элементалю и конкретной цели."""
-    if not h.is_elemental(player) or not (dealt or received):
-        return
-    marks = opponent.setdefault("geo_until", {})
-    # Новый эффект не даёт ману немедленно; уже действующий — +1 за сравнение.
-    if marks.get(str(player["id"]), 0) >= number and player["hp"] > 0 and not blocked:
-        report["geo_mana"] = report.get("geo_mana", 0) + h.restore_resource(player, "mana", 1)
-    if dealt and h.randrange(100) < 40:
-        marks[str(player["id"])] = number + 3
-        report["geo_applied"] = True
+    if h.is_elemental(player):
+        h.geo_attack_result(player, opponent, number, report, dealt=dealt, received=received, blocked=blocked)
+
 
 def crystal_marks(player):
     return max(0, min(6, player.get("crystal_marks", 0))) if h.is_elemental(player) else 0

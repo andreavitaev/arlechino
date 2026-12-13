@@ -393,7 +393,7 @@ def _publish_round(game):
         if not _retry_publication(key, "round", error):
             print(f"Ошибка сообщения дуэли {key}: {error}")
 
-def _finish(game, winner_id=None, *, winner_side=None, draw=False, reason=None):
+def _finish(game, winner_id=None, *, winner_side=None, draw=False, reason=None, joint_win=False):
     """Итог и освобождение участников — одна транзакция, без повторного зачёта."""
     key = game["id"]
     if key not in GAME_SESSIONS:
@@ -403,7 +403,10 @@ def _finish(game, winner_id=None, *, winner_side=None, draw=False, reason=None):
     _retire_panel(game)
     if reason:
         game["end_reason"] = reason
-    game.update(status="finished" if winner_id is not None or winner_side is not None or draw else "cancelled",
+    game.pop("kindred_offers", None)
+    if joint_win:
+        game["joint_win"] = True
+    game.update(status="finished" if winner_id is not None or winner_side is not None or draw or joint_win else "cancelled",
                 winner_id=winner_id, winner_side=winner_side, draw=draw)
     with closing(sqlite3.connect(profiles.DB_PATH, timeout=15)) as db, db:
         db.execute("INSERT INTO duel_results (game_id, payload) VALUES (?, ?)",
@@ -448,19 +451,30 @@ def _membership_callback(call, original, action):
         _finish(game, reason=f'Проверка завершена: {heros._plain_name(player)} покинул проверку. Без результата.')
         answer(call.id, 'Ты покинул проверку.')
         return
-    game.setdefault('departures', []).append(dict(player))
-    game['players'] = [p for p in game['players'] if p['id'] != uid]
-    if len({p['side'] for p in game['players'] if p['hp'] > 0}) < 2:
-        _finish(game, reason='Битва завершена: на одной из сторон не осталось живых участников. Без результата.')
+    if _leave_fight(game, original, {uid}):
         answer(call.id, 'Ты покинул битву.')
-        return
+    else:
+        answer(call.id, 'Не удалось изменить состав дуэли.')
+
+
+def _leave_fight(game, original, ids, *, reason=None):
+    """Единый атомарный выход одного или нескольких участников."""
+    departing = [p for p in game['players'] if p['id'] in ids]
+    actor = _hero(game, game.get('actor_id'))
+    game.setdefault('departures', []).extend(
+        {**p, 'kindred_exit': True} if reason == _KINDRED_REASON else dict(p) for p in departing)
+    game['players'] = [p for p in game['players'] if p['id'] not in ids]
+    _prune_kindred_offers(game)
+    if len({p['side'] for p in game['players'] if p['hp'] > 0}) < 2:
+        _finish(game, reason=reason or 'Битва завершена: на одной из сторон не осталось живых участников. Без результата.')
+        return True
     turn = game.get('turn') or {}
-    actor_left = game.get('actor_id') == uid
-    affected = actor_left or turn.get('target_id') == uid or any(
-        item.get('recipient') == uid for item in turn.get('actions', {}).values())
+    actor_left = game.get('actor_id') in ids
+    affected = actor_left or turn.get('target_id') in ids or any(
+        item.get('recipient') in ids for item in turn.get('actions', {}).values())
     if affected:
         if actor_left:
-            game['actor_id'] = _next_actor(game, player['side'])
+            game['actor_id'] = _next_actor(game, actor['side'])
             if game['actor_id'] is None and game.get('fight_round', {}).get('acted'):
                 for remaining in game['players']:
                     remaining['_turn_hp_lost'] = 0
@@ -468,12 +482,11 @@ def _membership_callback(call, original, action):
                 _record_fight_action(game, ctx, {}, {}, {}, _resource('wandering_light'), completed=True, end_only=True)
                 game.pop('fight_round', None)
                 game['round_number'] += 1
-                game['actor_id'] = _next_actor(game, player['side'])
+                game['actor_id'] = _next_actor(game, actor['side'])
                 alive = {p['side'] for p in game['players'] if p['hp'] > 0}
                 if len(alive) < 2:
                     _finish(game, winner_side=next(iter(alive), None), draw=not alive)
-                    answer(call.id, 'Ты покинул битву.')
-                    return
+                    return True
         _retire_panel(game)
         game.update(turn=None, rolls={}, roll_due={}, hp_messages=[], status='active',
                     fight_step=game.get('fight_step', 0) + 1)
@@ -481,18 +494,18 @@ def _membership_callback(call, original, action):
         if heros.race_property(remaining, 'ADJUST_MANA', False):
             heros.prepare_player(remaining, game['phase'], game=game)
     if not save_session(game):
-        answer(call.id, 'Не удалось изменить состав дуэли.')
-        return
+        return False
     if affected:
         _clear_pending_turn(game['id'])
         for mid in original.get('hp_messages', []):
             _close_keyboard({**original, 'message_id': mid})
     else:
         for token, pending in tuple(PENDING_INLINE.items()):
-            if pending['game_id'] == game['id'] and (pending['actor_id'] == uid or pending.get('reply_id') == uid or pending['choice'].get('recipient') == uid):
+            if pending['game_id'] == game['id'] and (pending['actor_id'] in ids or pending.get('reply_id') in ids or pending['choice'].get('recipient') in ids):
                 PENDING_INLINE.pop(token, None)
-    answer(call.id, 'Ты покинул битву.')
     _publish_round(game)
+    return True
+
 
 def info_membership(call, game_id, action):
     """Удалённое управление своей дуэлью из личного чата."""
@@ -514,7 +527,7 @@ def _result_text(game, page=None):
         return _fight_result_text(game, page)
     lines = ["<b>🎲 Дуэль — социальная проверка</b>"]
     winner = next((p for p in game["players"] if p["id"] == game.get("winner_id")), None)
-    lines.append(f'Победа: {heros.player_label(winner)}' if winner else escape(game.get("end_reason") or "Дуэль отменена без результата."))
+    lines.append("Победа обеих сторон." if game.get("joint_win") else f'Победа: {heros.player_label(winner)}' if winner else escape(game.get("end_reason") or "Дуэль отменена без результата."))
     lines.append("\n".join(f'{heros.player_label(p)}: {p["up"]} УП' for p in game["players"]))
     history = game["round_history"]
     if page is None:
@@ -676,20 +689,28 @@ def _resolve_round(game):
     players = game["players"]
     raw = dict(game["rolls"])
     ids = [str(p["id"]) for p in players]
+    joint = next((key for i, p in enumerate(players) if (key := heros.social_joint_win(
+        p, game["round_number"], (p["up"], players[1-i]["up"]), opponent=players[1-i]))), None)
     values, notes = heros.social_compare(*players, *(raw[uid] for uid in ids), game["round_number"])
+    if joint:
+        for line in notes:
+            line.append(f"{heros.skill_title(joint)}: победа обеих сторон")
     totals = dict(zip(ids, values))
     effects = dict(zip(ids, notes))
     for p in players:
         uid = str(p["id"])
         other = next(str(q["id"]) for q in players if q["id"] != p["id"])
         p["previous_social_loss"] = totals[uid] < totals[other]
-        p["up"] += int(totals[uid] > totals[other])
+        p["up"] = CHECK_GOAL if joint else p["up"] + int(totals[uid] > totals[other])
     game["round_history"].append({"number": game["round_number"], "raw": raw, "rolls": totals,
                                   "scores": {str(p["id"]): p["up"] for p in players}, "effects": effects,
                                   "actions": {str(p["id"]): heros.social_selected(p, game["round_number"]).get("action", "") for p in players}})
     game.pop("social_replies", None)  # Удаляем старые данные при обновлении.
     for p in players:
         p.pop("social_selected", None)
+    if joint:
+        _finish(game, joint_win=True)
+        return
     winner = next((p["id"] for p in players if p["up"] >= CHECK_GOAL), None)
     if winner is not None:
         _finish(game, winner)
@@ -782,7 +803,12 @@ def check_dice(message):
             if (opponent is None or reply.message_id <= current or reply.message_id >= message.message_id
                     or not any(p["id"] == opponent.id and p["id"] != user.id for p in game["players"])):
                 return True
-        _save_roll(deepcopy(game), uid, value)
+        game = deepcopy(game)
+        # Тема реплики, на которую ответили кубиком, доступна тематическим пассивным навыкам.
+        if reply.message_id != current and reply.message_id != heros.social_selected(_hero(game, user.id), game["round_number"]).get("message_id"):
+            if text := getattr(reply, "text", None) or getattr(reply, "caption", None):
+                _hero(game, user.id)["social_topic"] = {"round": game["round_number"], "text": text}
+        _save_roll(game, uid, value)
         return True
 
 def resume_games():
@@ -804,6 +830,61 @@ def resume_games():
 # ==================== БОЕВЫЕ ДУЭЛИ ====================
 def _hero(game, uid):
     return next((p for p in game['players'] if p['id'] == uid), None)
+
+# ==================== РОДНАЯ ДУША ====================
+_KINDRED_REASON = 'Единственный реальный соперник, что остался на поле боя - смерть, что осталась без работы из-за двух веселых дворфов.'
+
+
+def _kindred_pair(game, source, target):
+    return (game.get('type') == 'fight' and game.get('status') != 'lobby'
+            and source is not None and target is not None and source['side'] != target['side']
+            and all(p['hp'] > 0 and heros.race_property(p, 'KINDRED_SOUL', False) for p in (source, target)))
+
+
+def _prune_kindred_offers(game):
+    offers = game.get('kindred_offers', {})
+    for token, pair in tuple(offers.items()):
+        if not _kindred_pair(game, _hero(game, pair[0]), _hero(game, pair[1])):
+            offers.pop(token, None)
+    if not offers:
+        game.pop('kindred_offers', None)
+    return offers
+
+
+def _kindred_callback(call, game, original, action):
+    answer = _ui.answer_about_callback
+    uid = call.from_user.id
+    offers = _prune_kindred_offers(game)
+    if action.startswith('soul_accept_'):
+        token = action.removeprefix('soul_accept_')
+        pair = offers.get(token)
+        if not pair or pair[1] != uid:
+            answer(call.id, 'Это предложение недоступно или адресовано другому герою.')
+            return
+        if _leave_fight(game, original, set(pair), reason=_KINDRED_REASON):
+            answer(call.id, 'Дворфы покинули битву.')
+        else:
+            answer(call.id, 'Не удалось изменить состав битвы.')
+        return
+    value = action.removeprefix('soul_')
+    target = _hero(game, int(value)) if value.isdecimal() and len(value) <= 20 else None
+    if not _kindred_pair(game, _hero(game, uid), target):
+        answer(call.id, 'Родная душа доступна только живым Дворфам-противникам.')
+        return
+    for token, pair in tuple(offers.items()):
+        if pair[0] == uid:
+            if pair[1] == target['id']:
+                answer(call.id, 'Предложение уже отправлено.')
+                return
+            offers.pop(token)
+    offers[secrets.token_hex(5)] = [uid, target['id']]
+    game['kindred_offers'] = offers
+    if save_session(game):
+        answer(call.id, 'Предложение отправлено.')
+        _publish_round(game)
+    else:
+        answer(call.id, 'Не удалось отправить предложение.')
+
 
 def _team(game, player, *, enemies=False, alive=False):
     return [p for p in game['players'] if (p['side'] != player['side']) == enemies
@@ -909,7 +990,7 @@ def _fight_text(game):
             roll = 'пал' if p['hp'] <= 0 else _roll_state(game, uid) if active else ('действие выполнено' if uid in game.get('fight_round', {}).get('acted', []) else '—')
             body = [f'{marker}{heros.player_label(p)} | {roll}',
                     f'𝐇𝐏: {p["hp"]} / {p["max_hp"]}',
-                    f'𝐌𝐚𝐧𝐚: {p["mana"]} / {p["max_mana"]}']
+                    heros.resource_line(p)]
             effects = _fight_effect_lines(p, game['round_number'] - 1)
             if effects:
                 body.extend(['', *effects])
@@ -924,6 +1005,8 @@ def _fight_text(game):
     else:
         actor = _hero(game, game['actor_id'])
         blocks.append(f'Ход: {heros.player_label(actor)}.\nОтветь 🎲 или навыком на сообщение выбранного противника.')
+    if offers := _prune_kindred_offers(game):
+        blocks.append('\n'.join(f'🍻 {heros.player_label(_hero(game, pair[0]))} предлагает выпить {heros.player_label(_hero(game, pair[1]))}.' for pair in offers.values()))
     if departures := game.get('departures'):
         blocks.append('\n'.join(f'{heros.player_label(p)} <i>(покинул битву)</i>' for p in departures[-6:]))
     text = '\n\n'.join(blocks)
@@ -945,6 +1028,12 @@ def _fight_keyboard(game, rows):
     markup = _keyboard(key, *controls, rows)
     if game['status'] != 'lobby':
         markup.row(types.InlineKeyboardButton('Активные действия', switch_inline_query_current_chat=f'#{key} '))
+    for target in game['players']:
+        if any(_kindred_pair(game, source, target) for source in game['players']):
+            markup.row(types.InlineKeyboardButton(f'{heros.skill_title("dwarf_kindred_soul")}: {heros._plain_name(target)[:40]}', callback_data=f'duel:{key}:soul_{target["id"]}'))
+    for token, pair in _prune_kindred_offers(game).items():
+        source, target = (_hero(game, uid) for uid in pair)
+        markup.row(types.InlineKeyboardButton(f'Принять: {heros._plain_name(source)[:20]} → {heros._plain_name(target)[:20]}', callback_data=f'duel:{key}:soul_accept_{token}'))
     if game['round_history']:
         markup.row(types.InlineKeyboardButton('Результаты ходов', callback_data=f'duel:{key}:history_0'))
     return markup
@@ -971,9 +1060,14 @@ def _fight_callback(call, original, action):
         answer(call.id)
         _edit(game, _fight_history_pages(game)[page], _result_keyboard(game, page))
         return
+    if action.startswith('soul_'):
+        _kindred_callback(call, game, original, action)
+        return
     if action in ('join_1', 'join_2'):
         side = int(action[-1])
-        if call.from_user.is_bot or player or _busy(uid) or game.get('turn') or sum(p['side'] == side for p in game['players']) >= 3:
+        if (call.from_user.is_bot or player or _busy(uid) or game.get('turn')
+                or any(p['id'] == uid and p.get('kindred_exit') for p in game.get('departures', []))
+                or sum(p['side'] == side for p in game['players']) >= 3):
             answer(call.id, 'Вступление сейчас недоступно.')
             return
         _refresh()
@@ -1035,10 +1129,11 @@ def _choices(game, player):
     race, kind = heros.profile_keys(player)
     number = game['round_number']
     choices = []
+    heros.sync_intoxication(game, player)
     for action in heros.available_actions(kind, player):
         targets = _team(game, player, enemies=True, alive=True)
         known = _target(game, player, None)
-        if action.key == 'basic' or action.cost > player['mana'] or not any(heros.action_allowed(player, action, enemy, number) for enemy in ([known] if known else targets)):
+        if action.key == 'basic' or not heros.can_pay_action(player, action) or not any(heros.action_allowed(player, action, enemy, number) for enemy in ([known] if known else targets)):
             continue
         key = heros.action_key(kind, action, player)
         title = heros.action_title(kind, action, player)
@@ -1075,7 +1170,7 @@ def inline_skills(query, game_id=None):
     results = []
     media = _resource('db.media')
     social = game['type'] == 'check'
-    items = (heros.social_choices(player, game['round_number']) if str(player['id']) not in game['rolls'] else []) if social else _choices(game, player)
+    items = (heros.social_choices(player, game['round_number'], (player['up'], next(p['up'] for p in game['players'] if p['id'] != player['id'])), opponent=next(p for p in game['players'] if p['id'] != player['id'])) if str(player['id']) not in game['rolls'] else []) if social else _choices(game, player)
     action = query.query.strip()
     search = action.casefold()
     if not social and (not search or search.startswith('/hp') or 'ход' in search):
@@ -1204,7 +1299,7 @@ def confirm_skill(call):
             return
         if item['kind'] == 'social':
             if (game['type'] != 'check' or not player or str(uid) in game['rolls']
-                    or not heros.select_social_skill(player, game['round_number'], item['key'], pending['message_id'], pending.get('action', ''))):
+                    or not heros.select_social_skill(player, game['round_number'], item['key'], pending['message_id'], pending.get('action', ''), scores=(player['up'], next(p['up'] for p in game['players'] if p['id'] != uid)), opponent=next(p for p in game['players'] if p['id'] != uid))):
                 answer(call.id, 'Навык больше недоступен.')
                 return
             if not save_session(game):
@@ -1247,8 +1342,8 @@ def confirm_skill(call):
         elif item['kind'] == 'heal' or item['mode'] == 'double':
             recipient = _hero(game, reply_id)
             item = {**item, 'recipient': recipient['id'] if recipient and recipient['side'] == player['side'] and recipient['hp'] > 0 else uid}
-            if not heros.support_allowed(player, _hero(game, item['recipient'])):
-                answer(call.id, 'Магия света не может помочь носителю тьмы.', show_alert=True)
+            if not heros.support_target_allowed(player, heros._selected_action(player, item), _hero(game, item['recipient'])):
+                answer(call.id, 'Молитва Трактирщика — только союзнику.' if item['mode'] == 'prayer' and heros.has_synergy(player, 'innkeeper') and item['recipient'] == uid else 'Магия света не может помочь носителю тьмы.', show_alert=True)
                 return
         turn = game.get('turn') or {'target_id': target['id'], 'actions': {}, 'dice_messages': {}}
         turn['actions'][str(uid)] = {**item, 'message_id': pending['message_id']}
@@ -1331,7 +1426,7 @@ def _fight_result_text(game, page):
             if p['side'] != n:
                 continue
             body = [heros.player_label(p), f'𝐇𝐏: {p["hp"]} / {p["max_hp"]}',
-                    f'𝐌𝐚𝐧𝐚: {p["mana"]} / {p["max_mana"]}']
+                    heros.resource_line(p)]
             lines.append('<blockquote expandable>' + '\n'.join(body) + '</blockquote>')
         blocks.append('\n'.join(lines))
     if game.get('departures'):
@@ -1382,10 +1477,13 @@ def _resolve_fight(game):
     state = _fight_round_state(game, light)
     blocked_before = {p['id']: _blocked(p, number) for p in game['players']}
     records = {}
+    skip_reports = {p['id']: {} for p in pair}
+    skipped = {p['id'] for p in pair if heros.intoxication_skip(game, p, skip_reports[p['id']])}
     for p in pair:
         uid = p['id']
         item = turn['actions'].get(str(uid), {'mode': 'basic', 'kind': 'attack', 'title': heros.option_name('Названия способностей', 'basic')})
-        forced = heros.forced_action(p, game, number)
+        heros.sync_intoxication(game, p)
+        forced = None if uid in skipped else heros.forced_action(p, game, number)
         if forced:
             item = {'mode': forced.key, 'kind': 'attack', 'title': heros.attack_marker(p, forced) + heros.action_title(heros.profile_keys(p)[1], forced, p)}
         opponent = pair[1] if p is pair[0] else pair[0]
@@ -1398,18 +1496,23 @@ def _resolve_fight(game):
         action = heros._selected_action(p, item) if item['kind'] in ('attack', 'heal') else None
         if action and item['mode'] == 'oni' and action.key == 'veil':
             item = {**item, 'mode': 'veil', 'title': heros.attack_marker(p, action) + heros.action_title('assassin', action, p)}
-        cost = action.cost if action else 0
-        if cost > p['mana'] or (action is not None and not heros.action_allowed(p, action, opponent, number)) or (action is None and item['kind'] in ('attack', 'heal') and item['mode'] != 'basic'):
+        if (action is not None and (not heros.can_pay_action(p, action) or not heros.action_allowed(p, action, opponent, number))) or (action is None and item['kind'] in ('attack', 'heal') and item['mode'] != 'basic'):
             item = {'mode': 'defense', 'kind': 'support', 'title': 'Защита'}
-            action, cost = None, 0
+            action = None
+        if uid in skipped or (action and action.support and not heros.support_target_allowed(p, action, _hero(game, item.get('recipient', uid)))):
+            item = {'mode': 'defense', 'kind': 'support', 'title': 'Защита'}
+            action = None
+            intuition = False
         elemental_defense = heros.is_elemental(p) and p['mana'] == 0 and item['mode'] in ('basic', 'defense')
         if elemental_defense:
             item = {'mode': 'defense', 'kind': 'support', 'title': '💠 Защита'}
-            action, cost = None, 0
-        elif heros.is_elemental(p) and item['mode'] == 'basic':
-            item = {**item, 'title': heros.attack_marker(p, action) + heros.skill_title('basic')}
-        p['mana'] -= cost
-        records[uid] = {'item': item, 'action': action, 'report': {'hero_mana_spent': cost}, 'result': 'ничья', 'elemental_defense': elemental_defense, 'intuition': intuition, 'natural_roll': raw[uid]}
+            action = None
+        elif item['mode'] == 'basic' and heros.has_synergy(p, 'elemental', 'miner'):
+            item = {**item, 'title': heros.attack_marker(p, action) + heros.action_title(heros.profile_keys(p)[1], action or heros.ATTACK, p)}
+        report = skip_reports[uid]
+        if action is not None:
+            heros.spend_action(p, action, report, game=game, number=number)
+        records[uid] = {'item': item, 'action': action, 'report': report, 'result': 'пропуск действия' if uid in skipped else 'ничья', 'elemental_defense': elemental_defense, 'intuition': intuition, 'natural_roll': raw[uid]}
         if item['kind'] == 'support' and heros.special_action(game, p, item, raw[uid], records[uid]['report'], number):
             records[uid]['item'] = {**item, '_special_handled': True}
         if bribable:
@@ -1438,7 +1541,7 @@ def _resolve_fight(game):
         uid, eid = p['id'], enemy['id']
         rec, other = records[uid], records[eid]
         action = heros.ATTACK if rec['intuition'] else rec['action']
-        if other['item']['kind'] == 'attack' and heros.try_parry(p, enemy, action, raw[uid], not heros.is_magical_attack(enemy, other['action']), rec['report'], number):
+        if p['id'] not in skipped and other['item']['kind'] == 'attack' and not heros.non_damage_action(enemy, other['action']) and heros.try_parry(p, enemy, action, raw[uid], not heros.is_magical_attack(enemy, other['action']), rec['report'], number):
             other['parried'] = True
             rec['parry_success'] = True
     for p, enemy in (pair, pair[::-1]):
@@ -1458,7 +1561,9 @@ def _resolve_fight(game):
         loser = next(p for p in pair if p is not winner)
         wid, lid = winner['id'], loser['id']
         rec = records[wid]
-        if rec['item']['kind'] == 'attack' and not rec.get('dodged') and not rec.get('parried') and not rec.get('parry_success') and winner['hp'] > 0 and loser['hp'] > 0 and not heros.combat_value(winner, "attack_missed", False):
+        if rec['item']['kind'] == 'attack' and winner['hp'] > 0 and heros.comparison_effect(winner, loser, rec['action'], totals[wid] - totals[lid], rec['report'], number):
+            rec['result'] = 'эффект применён' if rec['report'].get('intoxication_applied') or rec['report'].get('hoppy_courage_applied') else 'эффект не применён'
+        elif rec['item']['kind'] == 'attack' and not rec.get('dodged') and not rec.get('parried') and not rec.get('parry_success') and winner['hp'] > 0 and loser['hp'] > 0 and not heros.combat_value(winner, "attack_missed", False):
             action = rec['action'] or heros.ATTACK
             gap = totals[wid] - totals[lid]
             magical = heros.is_magical_attack(winner, action)
@@ -1561,18 +1666,18 @@ def _resolve_fight(game):
         uid = p['id']
         rec = records[uid]
         if not rec.get("parry_success"):
-            heros.combat_event(p, "comparison_result", totals[uid] - totals[enemy['id']])
+            heros.comparison_result(p, totals[uid] - totals[enemy['id']], rec['report'])
         heros.crystal_gain(p, rec['report'], lost=totals[uid] < totals[enemy['id']], defending=rec['elemental_defense'])
         if rec['item']['kind'] == 'attack' and (totals[uid] <= totals[enemy['id']] or rec.get('dodged')):
             heros.kitsune_failed_attack(p, rec['action'], rec['report'], number)
-        if rec['item']['kind'] != 'attack' and p['hp'] > 0:
+        if rec['item']['kind'] != 'attack' and p['hp'] > 0 and uid not in skipped:
             gap = totals[uid] - totals[enemy['id']]
             _apply_support(game, p, rec['item'], gap > 0, raw[uid], gap, rec['report'])
             if rec['result'] == 'ничья' and gap:
                 rec['result'] = 'проверка пройдена' if gap > 0 else 'проверка проиграна' 
     # Второй нож — отдельное попадание, не новое сравнение кубиков.
     for p, enemy in (pair, pair[::-1]):
-        if enemy['hp'] <= 0:
+        if enemy['hp'] <= 0 or p['id'] in skipped:
             continue
         uid, eid = p['id'], enemy['id']
         rec = records[uid]
@@ -1687,12 +1792,7 @@ def _record_fight_action(game, ctx, records, raw, totals, light, *, completed, e
             if not rec:
                 brief.append(heros.player_label(p))
             brief.append(hp_line)
-        mana_line = f'𝐌𝐚𝐧𝐚: {p["mana"]} / {p["max_mana"]}'
-        if report.get('hero_mana_spent'):
-            mana_line += f' | -{report["hero_mana_spent"]} маны'
-        if report.get('focus_mana'):
-            mana_line += f' | +{report["focus_mana"]} маны'
-        lines.append(mana_line)
+        lines.append(heros.resource_line(p, report=report))
         report.update(heros.player_snapshot(p, completed))
         report.update(ctx.get('hidden_blade_reports', {}).get(uid, {}))
         report.update(ctx.get('shadow_clone_reports', {}).get(uid, {}))
@@ -1720,6 +1820,7 @@ def _record_fight_action(game, ctx, records, raw, totals, light, *, completed, e
         if state['group']:
             item['step'] = len(state['acted'])
     game['round_history'].append(item)
+    _prune_kindred_offers(game)
     if completed == number:
         # Воскрешение Феи на начале следующего хода; не заимствуем Лионию.
         for p in game['players']:

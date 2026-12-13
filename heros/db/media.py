@@ -151,6 +151,128 @@ HERO_THUMBNAILS = {
     "demon_evolve_raphael": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/demon_evolve_raphael.png",
     "demon_evolve_beelzebub": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/demon_evolve_beelzebub.png",  
     "demon_ramiris": "https://raw.githubusercontent.com/andreavitaev/arlechino/refs/heads/main/miniature/demon_ramiris.png",
+
+    # ===== ДВОРФЫ И ЭПОХА МАГОТЕХНОЛОГИЙ =====
+    # Пустая строка — миниатюра ещё не добавлена.
+    # Дворф
+    "dwarf_kindred_soul": "",  # Родная душа
+    "dwarf_mining_mastery": "",  # Шахтёрское мастерство
+    "dwarf_battle_folk": "",  # Боевой народ
+    "social_dwarf_elf": "",  # У этих блятских эльфов!
+    "social_dwarf_ale": "",  # Эйа, Эйа, Хо!
+    "social_dwarf_kin": "",  # Рыбак рыбака...
+    # Трактирщик
+    "innkeeper_basic": "",  # Обычная атака
+    "innkeeper_ray": "",  # Луч света
+    "innkeeper_heal": "",  # Исцеление
+    "innkeeper_prayer": "",  # Молитва
+    "innkeeper_fire_wine": "",  # Пойте духи огненного вина!
+    "innkeeper_intoxication": "",  # Опьянение
+    "innkeeper_hoppy_courage": "",  # Хмельная отвага
+    "innkeeper_runes": "",  # Руническое искусство
+    "social_innkeeper_treat": "",  # За счёт заведения!
+    "social_innkeeper_heard": "",  # Я и не такое слышал...
+    # Славный рудокоп
+    "miner_basic": "",  # Обычная атака
+    "miner_spark": "",  # Поток
+    "miner_wave": "",  # Каменный дождь
+    "miner_storm": "",  # Обрушение
+    "miner_runes": "",  # Руническая минерализация
+    "miner_cover": "",  # Завалы
+    "social_miner_gold": "",  # На вес золота
+    "social_miner_vein": "",  # Чует жилу
+    # Техномаг
+    "technomancer_basic": "",  # Обычная атака
+    "technomancer_impulse": "",  # Магомеханический импульс
+    "technomancer_discharge": "",  # Энергетический разряд
+    "technomancer_summon": "",  # Сотворение магоконструкта
+    "technomancer_repair": "",  # Ремонт
+    "technomancer_dismantle": "",  # Демонтаж
+    "social_technomancer_era": "",  # Да здравствует эра маготехнологий!
+    # Техножрец
+    "techpriest_basic": "",  # Обычная атака
+    "techpriest_impulse": "",  # Магомеханический импульс
+    "techpriest_discharge": "",  # Энергетический разряд
+    "techpriest_summon": "",  # Сотворение Сервитора типа А
+    "techpriest_repair": "",  # Ремонт
+    "techpriest_servitorize": "",  # Сервиторизация
+    "techpriest_dismantle": "",  # Демонтаж
+    "techpriest_flesh": "",  # Механизированная плоть
+    "techpriest_blessing": "",  # Благословение машины
+    "techpriest_autonomy": "",  # Автономность
+    "techpriest_nature_rejection": "",  # Отторжение природы
+    "social_techpriest_flesh": "",  # Плоть слаба
+    "social_techpriest_omnissiah": "",  # Во славу Омниссии!
+    "social_techpriest_heresy": "",  # Ересь!
+    # Новатор
+    "innovator_basic": "",  # Обычная атака
+    "innovator_sparagmos": "",  # Спарагмос
+    "innovator_shaker": "",  # Шейкер
+    "innovator_summon": "",  # Сотворение Сосуда сознания
+    "innovator_reconstruct": "",  # Реконструкция
+    "innovator_dispose": "",  # Утилизация
+    "innovator_zoaholic": "",  # Зоахолик
+    "innovator_decay": "",  # Распад личности
+    "innovator_takeover": "",  # Захват тела
+    "innovator_nature_rejection": "",  # Отказ Феи и Лионии
+    "social_innovator_splendid": "",  # Великолепно!
+    "social_innovator_love": "",  # Любовь принимает разные формы
+    "social_innovator_humanity": "",  # За пределами человечности
+    # Магоконструкты
+    "construct_mechanical": "",  # Механический
+    "construct_stone": "",  # Каменный
+    "construct_light": "",  # Светлый
+    "construct_dark": "",  # Тёмный
+    "construct_shadow": "",  # Теневой
+    "construct_yin": "",  # Инь
+    "construct_yang": "",  # Ян
+    # Сервиторы типа А
+    "servitor_a_mechanical": "",  # Механический
+    "servitor_a_stone": "",  # Каменный
+    "servitor_a_light": "",  # Светлый
+    "servitor_a_dark": "",  # Тёмный
+    "servitor_a_shadow": "",  # Теневой
+    "servitor_a_yin": "",  # Инь
+    "servitor_a_yang": "",  # Ян
+    # Сервитор типа С
+    "servitor_c": "",  # Общая миниатюра Сервитора типа С
+    # Сосуд сознания — Воин
+    "vessel_warrior": "",  # Анкета
+    "vessel_warrior_basic": "",  # Обычная атака
+    "vessel_warrior_slash": "",  # slash
+    "vessel_warrior_break": "",  # break
+    "vessel_warrior_blade": "",  # blade
+    # Сосуд сознания — Клирик
+    "vessel_cleric": "",  # Анкета
+    "vessel_cleric_basic": "",  # Обычная атака
+    "vessel_cleric_ray": "",  # Луч света
+    "vessel_cleric_heal": "",  # Исцеление
+    "vessel_cleric_prayer": "",  # Молитва
+    # Сосуд сознания — Ассасин
+    "vessel_assassin": "",  # Анкета
+    "vessel_assassin_basic": "",  # Обычная атака
+    "vessel_assassin_cut": "",  # cut
+    "vessel_assassin_shade": "",  # shade
+    "vessel_assassin_veil": "",  # veil
+    # Сосуд сознания — Маг
+    "vessel_mage": "",  # Анкета
+    "vessel_mage_basic": "",  # Обычная атака
+    "vessel_mage_spark": "",  # spark
+    "vessel_mage_wave": "",  # wave
+    "vessel_mage_storm": "",  # storm
+    # Сосуд сознания — Тёмный маг
+    "vessel_dark_mage": "",  # Анкета
+    "vessel_dark_mage_basic": "",  # Обычная атака
+    "vessel_dark_mage_spark": "",  # spark
+    "vessel_dark_mage_wave": "",  # wave
+    "vessel_dark_mage_storm": "",  # storm
+    "vessel_dark_mage_mantra": "",  # Мантра о бездне
+    # Сосуд сознания — Техномаг
+    "vessel_technomancer": "",  # Анкета
+    "vessel_technomancer_basic": "",  # Обычная атака
+    "vessel_technomancer_impulse": "",  # Магомеханический импульс
+    "vessel_technomancer_discharge": "",  # Энергетический разряд
+    "vessel_technomancer_repair": "",  # Ремонт
 }
 
 # ===== ВЫБОР МИНИАТЮРЫ ГЕРОЯ =====

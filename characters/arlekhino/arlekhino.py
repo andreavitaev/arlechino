@@ -48,9 +48,9 @@ GAME_RESULTS_READY = threading.Event() # Истории завершённых �
 # ==================== СОХРАНЕНИЕ ИГРОВЫХ ДАННЫХ ====================
 def _record_hero_statistics(db, game_id, kind, character_outcome, participants):
     """Итог персонажа инвертируется для героев. Одна запись на героя и игру."""
-    if kind not in ("fight", "check") or character_outcome not in ("win", "loss"):
+    if kind not in ("fight", "check") or character_outcome not in ("win", "loss", "joint_win"):
         return
-    outcome = "win" if character_outcome == "loss" else "loss"
+    outcome = "win" if character_outcome in ("loss", "joint_win") else "loss"
     db.executemany("""INSERT OR IGNORE INTO hero_character_stats
         (game_id, user_id, kind, outcome) VALUES (?, ?, ?, ?)""",
         ((game_id, uid, kind, outcome) for uid in set(participants)
@@ -486,7 +486,7 @@ def about_keyboard(categories, parent_keys=()):
 
     return keyboard
 
-def show_about_menu(chat_id, message_id=None, current_media=False):
+def show_about_menu(chat_id, message_id=None, current_media=False, thread_id=None):
     """Показывает главное меню анкеты."""
 
     categories = [
@@ -502,7 +502,7 @@ def show_about_menu(chat_id, message_id=None, current_media=False):
     keyboard = about_keyboard(categories)
     keyboard.add(types.InlineKeyboardButton("❰ К персонажам", callback_data="common_about:menu"))
     return ui.show_about_page(
-        chat_id, message_id, text, keyboard, current_media=current_media
+        chat_id, message_id, text, keyboard, current_media=current_media, thread_id=thread_id
     )
 
 # ==================== ВЫБОР МЕДИА ПЕРСОНАЖА ====================
@@ -560,7 +560,7 @@ def pick_check_media():
 
     return random.choice(valid) if valid else []
 
-def show_about_category(chat_id, message_id, category, parents=(), current_media=False):
+def show_about_category(chat_id, message_id, category, parents=(), current_media=False, thread_id=None):
     """Показывает выбранную категорию и фотографии."""
 
     parent_keys = tuple(item["key"] for item in parents)
@@ -592,7 +592,7 @@ def show_about_category(chat_id, message_id, category, parents=(), current_media
 
     return ui.show_about_page(
         chat_id, message_id, text, keyboard, category["images"],
-        current_media=current_media
+        current_media=current_media, thread_id=thread_id
     )
 
 # ==================== ПРОФИЛИ ГЕРОЕВ ====================
@@ -612,7 +612,7 @@ def callback_about(call):
     data = call.data
     if data.startswith(ABOUT_PREFIX):
         data = "about:" + data[len(ABOUT_PREFIX):]
-    if not call.message or call.message.chat.type != "private":
+    if not call.message or not bot.owner_in_group(call.message.chat):
         ui.answer_about_callback(call.id)
         return
 
@@ -664,11 +664,11 @@ def callback_about(call):
 
         try:
             if data == "about:back":
-                show_about_menu(chat_id, message_id, current_media=current_media)
+                show_about_menu(chat_id, message_id, current_media=current_media, thread_id=getattr(call.message, "message_thread_id", None))
             else:
                 show_about_category(
                     chat_id, message_id, category, path[:-1],
-                    current_media=current_media
+                    current_media=current_media, thread_id=getattr(call.message, "message_thread_id", None)
                 )
         except ApiTelegramException as error:
             if "message is not modified" not in error.description.lower():
@@ -754,6 +754,12 @@ def load_social_modules(abilities=None):
         modules[key] = module
 
     return modules
+
+def social_character(game):
+    module = load_social_modules().get("socbuff_4")
+    blocks = getattr(module, "blocks_social", None)
+    return {"character": True, "social_block_skills": bool(blocks and blocks(game))}
+
 
 def available_social_skills(game):
     """Возвращает навыки, доступные для выбора."""
@@ -924,7 +930,7 @@ def social_bonus(game, skill, action):
     modules = load_social_modules()
     selected = modules.get(skill["id"])
 
-    if selected is None:
+    if selected is None or selected.SKILL.get("passive"):
         return 0
 
     bonus = selected.calculate_bonus(game, action)
@@ -1182,7 +1188,9 @@ def finish_check_round(game):
     total = raw + game["current_bonus"]
     raw_rolls = game["rolls"]
     rolls, opposing_totals, effects, character_effects = {}, {}, {}, {}
-    character = {"character": True, "social_immune": (game.get("selected_skill") or {}).get("id") == "socbuff_4"}
+    character = social_character(game)
+    joint = next((key for p in game["players"] if (key := hero_combat.social_joint_win(
+        p, game["round_number"], (game["opponent_up"].get(p["id"], 0), game["arlechino_up"]), opponent=character))), None)
     for player in game["players"]:
         uid = player["id"]
         values, notes = hero_combat.social_compare(player, character, raw_rolls[uid], total, game["round_number"])
@@ -1221,7 +1229,13 @@ def finish_check_round(game):
     finished = None
     outcome = None
 
-    if round_number == 4 and opponents and all(
+    if joint:
+        outcome = "joint_win"
+        finished = f"{hero_combat.skill_title(joint)}: победа обеих сторон."
+        game["arlechino_up"] = score = 5
+        for uid in opponents:
+            opponents[uid] = 5
+    elif round_number == 4 and opponents and all(
         score - points >= 2
         for points in opponents.values()
     ):
@@ -2262,7 +2276,7 @@ def inline_skills(query):
                 return []
             player = next((p for p in game["players"] if p["id"] == query.from_user.id), None)
             results = []
-            for item in sorted(hero_combat.social_choices(player, game["round_number"]),
+            for item in sorted(hero_combat.social_choices(player, game["round_number"], (game["opponent_up"].get(player["id"], 0), game["arlechino_up"]), opponent=social_character(game)),
                                key=lambda item: hero_combat.social_search_rank(item, action)):
                 token = secrets.token_urlsafe(9)
                 PENDING_INLINE[token] = dict(created=now, game_id=game["id"], round_number=game["round_number"],
@@ -2628,7 +2642,7 @@ def confirm_skill(call):
             player = next((p for p in game["players"] if p["id"] == call.from_user.id), None)
             item = pending["choice"]
             if (not player or player["id"] in game["rolls"] or game.get("bot_roll") is not None
-                    or not hero_combat.select_social_skill(player, game["round_number"], item["key"], pending["message_id"], pending.get("action", ""))):
+                    or not hero_combat.select_social_skill(player, game["round_number"], item["key"], pending["message_id"], pending.get("action", ""), scores=(game["opponent_up"].get(player["id"], 0), game["arlechino_up"]), opponent=social_character(game))):
                 bot.answer_callback_query(call.id, "Навык больше недоступен.")
                 return
             PENDING_INLINE.pop(token, None)
@@ -2714,6 +2728,9 @@ def confirm_skill(call):
                     player,
                 )
                 choice["target_id"] = recipient["id"]
+                if key == "hero_action" and choice.get("kind") == "healing" and not hero_combat.support_target_allowed(player, hero_combat._selected_action(player, choice), recipient):
+                    bot.answer_callback_query(call.id, "Молитва Трактирщика — только союзнику." if choice.get("mode") == "prayer" and hero_combat.has_synergy(player, "innkeeper") and recipient["id"] == player["id"] else "Магия света не может помочь носителю тьмы.", show_alert=True)
+                    return
                 if choice.get("kind") == "healing" or key == "lionia":
                     if not hero_combat.light_allowed(recipient) and (key == "lionia" or not hero_combat.support_allowed(player, recipient)):
                         bot.answer_callback_query(call.id, "Магия света не может помочь носителю тьмы.", show_alert=True)
@@ -3008,6 +3025,7 @@ def confirm_skill(call):
             return
 
         if weapon_action or attack_action:
+            before_confirm = {name: game[name] for name in ("weapon_equipped", "demon_fury_unlocked") if name in game}
             if weapon_action:
                 game["weapon_equipped"] = new_state
             else:
@@ -3040,7 +3058,8 @@ def confirm_skill(call):
                 ],
                 "rolls": {},
                 "opponent_actions": {},
-                "skill": skill if attack_action else None
+                "skill": skill if attack_action else None,
+                "before_confirm": before_confirm
             }
 
             game["turn_state"] = "waiting_dice"
@@ -3444,6 +3463,7 @@ def fight_try_phase_change(game, modules):
                     "max_hp": p["max_hp"],
                     "mana": p["mana"],
                     "max_mana": p["max_mana"],
+                    **hero_combat.rune_snapshot(p),
                 }
                 for p in game["players"]
             ]
@@ -4047,6 +4067,9 @@ def fight_hp_text(game):
         fight_effect_lines(modules, "hp_lines", game, title)
     )
 
+    if innkeeper := hero_combat.synergy_source("innkeeper", game):
+        stats.extend(innkeeper.card_lines_wine(innkeeper.recipient_snapshot(game, game["turn_number"] - 1)))
+
     if any(until >= game["turn_number"] for until in game.get("vulnerability", {}).values()):
         stats.append(escape(hero_combat.effect_title("vulnerability")))
 
@@ -4090,7 +4113,7 @@ def fight_hp_text(game):
         )
 
         mana = (
-            f'\n𝐌𝐚𝐧𝐚: {player["mana"]} / {player["max_mana"]}'
+            "\n" + hero_combat.resource_line(player)
             if "mana" in player else ""
         )
         record = turn.get("opponent_actions", {}).get(player["id"], {})
@@ -4109,17 +4132,7 @@ def fight_hp_text(game):
 
 # ===== ИСТОРИЯ БОЕВЫХ ХОДОВ =====
 def fight_mana_line(data, *, label="𝐌𝐚𝐧𝐚"):
-    line = f'{label}: {data["mana"]} / {data["max_mana"]}'
-    spent = data.get("mana_spent", data.get("hero_mana_spent", 0))
-    restored = data.get("focus_mana", 0)
-
-    if spent:
-        line += f" | -{spent} маны"
-
-    if restored:
-        line += f" | +{restored} маны"
-
-    return line
+    return hero_combat.resource_line(data, label=label)
 
 def fight_turn_body(
     item, channel_title, history=False
@@ -4164,7 +4177,7 @@ def fight_turn_body(
     module = load_attack_module(item.get("skill_module"))
     report_lines = getattr(module, "report_lines", None)
 
-    if report_lines and title(item.get("skill_title_key") or ""):
+    if report_lines and not item.get("intoxication_skipped") and title(item.get("skill_title_key") or ""):
         effects.extend(report_lines(item, title))
 
     lines.extend(effects)
@@ -4362,6 +4375,24 @@ def finish_fight_turn(game):
         or (min_damage_roll is not None and ar_roll >= min_damage_roll)
     )
 
+    # Опьянение проверяется до активации выбранных навыков.
+    skip_report = {}
+    boss_skipped = hero_combat.intoxication_skip(game, game, skip_report, character=True)
+    skipped_reports = {p["id"]: {} for p in game["players"] if p["id"] in turn["player_ids"]}
+    skipped = {p["id"] for p in game["players"] if p["id"] in skipped_reports
+               and hero_combat.intoxication_skip(game, p, skipped_reports[p["id"]])}
+    for uid in skipped:
+        turn.get("opponent_actions", {}).pop(uid, None)
+    if boss_skipped:
+        # Выбор оружия и открытие ярости раньше происходили при подтверждении.
+        if "before_confirm" in turn:
+            for name in ("weapon_equipped", "demon_fury_unlocked"):
+                if name in turn["before_confirm"]:
+                    game[name] = turn["before_confirm"][name]
+                else:
+                    game.pop(name, None)
+        direct_attack = True  # Герои сравнивают кубики, но персонаж не атакует.
+
     # ===== ПОДГОТОВКА ЭФФЕКТОВ =====
     game["_turn_hp_lost"] = 0
     for player in game["players"]:
@@ -4381,22 +4412,22 @@ def finish_fight_turn(game):
     ctx = {
         "game": game,
         "turn": turn,
-        "skill": skill,
+        "skill": {"id": "intoxication_skip"} if boss_skipped else skill,
         "roll": ar_roll,
         "active_buffs": active_buffs,
         "load_buff": load_buff,
         "attack": (
             prepare(game, ar_roll, active_buffs, load_buff)
-            if prepare else {}
+            if prepare and not boss_skipped else {}
         ),
         "hits": [],
         "samurai_debt_before": {p["id"]: hero_combat.samurai_debt(p) for p in game["players"]},
-        "report": {"life_gains": 0}
+        "report": {"life_gains": 0, **skip_report}
     }
 
     # Автоматический выбор навыка при полной потере рассудка, до применения помощи.
     for player in game["players"]:
-        if player["id"] not in turn["player_ids"] or player["hp"] <= 0:
+        if player["id"] not in turn["player_ids"] or player["hp"] <= 0 or player["id"] in skipped:
             continue
         action = hero_combat.forced_action(player, game, turn["number"])
         if action:
@@ -4407,8 +4438,8 @@ def finish_fight_turn(game):
     run_fight_hooks(modules, "prepare_attack", ctx)
 
     players = []
-    after_comparisons = getattr(module, "after_comparisons", None)
-    can_hit = getattr(module, "can_hit", None)
+    after_comparisons = None if boss_skipped else getattr(module, "after_comparisons", None)
+    can_hit = None if boss_skipped else getattr(module, "can_hit", None)
     comparisons = []
     hero_targets = []
 
@@ -4443,20 +4474,24 @@ def finish_fight_turn(game):
             "action_kind": action_kind,
             "opponent_roll": roll,
             "natural_roll": roll,
-            "physical_hit": direct_attack and skill["id"] in (
+            "physical_hit": direct_attack and skill.get("id") in (
                 "normal_attack_f1", "normal_attack_f2_scythes", "normal_attack_f2_threads"
             ),
             "hero": player,
-            "report": tree_reports.get(uid, {})
+            "report": {**tree_reports.get(uid, {}), **skipped_reports.get(uid, {})}
         }
 
         if player["hp"] <= 0:
             # Перенаправление удара может убить участника до его сравнения.
             target.update(skip_comparison=True, result="герой пал до своего действия")
         else:
+            if uid in skipped:
+                target["action_kind"] = "defense"
             run_fight_hooks(
                 modules, "on_player_start", ctx, player, target
             )
+            if uid in skipped:
+                target.update(defense_only=True, intoxication_skipped=True, result="пропуск действия")
 
         result = "ничья"
 
@@ -4483,10 +4518,10 @@ def finish_fight_turn(game):
                 )
 
         target["gap"] = gap
-        target["attack_id"] = skill["id"]
+        target["attack_id"] = skill.get("id", "weapon")
         target["life_debt_hit"] = bool(skill.get("block_regeneration_on_win") and "buff_4" in skill.get("buffs", ()))
         hero_action = hero_combat.ATTACK if target.get("intuition") else target.get("hero_action")
-        parried = (not target.get("skip_comparison") and direct_attack and (not can_hit or can_hit(skill, player))
+        parried = (not boss_skipped and uid not in skipped and not target.get("skip_comparison") and direct_attack and (not can_hit or can_hit(skill, player))
                    and hero_combat.try_parry(player, game, hero_action, target["natural_roll"], target["physical_hit"], target["report"], turn["number"]))
         if parried:
             result = "атака парирована"
@@ -4504,7 +4539,9 @@ def finish_fight_turn(game):
             gap = 0
 
         # Соперник выиграл сравнение
-        if gap < 0 and not target.get("defense_only") and not target.get("skip_comparison"):
+        if gap < 0 and not target.get("defense_only") and not target.get("skip_comparison") and hero_combat.comparison_effect(player, game, target.get("hero_action"), -gap, target["report"], turn["number"]):
+            result = "эффект применён" if target["report"].get("intoxication_applied") else "эффект не применён"
+        elif gap < 0 and not target.get("defense_only") and not target.get("skip_comparison"):
             if not direct_attack:
                 ctx["initiative_lost"] = True
                 damage = -gap
@@ -4524,7 +4561,7 @@ def finish_fight_turn(game):
                 module, "on_initiative_loss", None
             )
 
-            if not direct_attack and initiative_loss:
+            if not boss_skipped and not direct_attack and initiative_loss:
                 initiative_loss(
                     ctx, player, target, -gap
                 )
@@ -4566,7 +4603,7 @@ def finish_fight_turn(game):
             result = f"нанесено {damage} ед.урона"
 
         # Персонаж выиграл сравнение
-        elif gap > 0:
+        elif gap > 0 and not boss_skipped:
             if direct_attack and can_hit and not can_hit(skill, player):
                 result = "вне зоны взрыва"
             elif direct_attack:
@@ -4612,7 +4649,7 @@ def finish_fight_turn(game):
                 result = "инициатива проиграна"
 
         if not target.get("skip_comparison"):
-            hero_combat.combat_event(player, "comparison_result", -gap)
+            hero_combat.comparison_result(player, -gap, target["report"])
             hero_combat.crystal_gain(player, target["report"], lost=gap > 0, defending=target.get("elemental_defense", False))
         if gap >= 0 and not target.get("skip_comparison"):
             hero_combat.kitsune_failed_attack(player, target.get("hero_action"), target["report"], turn["number"])
@@ -4622,7 +4659,7 @@ def finish_fight_turn(game):
             )
         hero_combat.resolve_hidden_blades(ctx)
         hero_combat.resolve_shadow_clones(ctx)
-        if gap > 0 and game["hp"] > 0:
+        if gap > 0 and not boss_skipped and game["hp"] > 0:
             counter = hero_combat.neko_counter(player, target["report"].get("damage_to_player", 0), target["report"])
             if counter:
                 counter = min(game["hp"], counter)
@@ -4634,8 +4671,9 @@ def finish_fight_turn(game):
             "tag": player["tag"],
             "roll": turn["rolls"][uid],
             "result": target.get("result", result),
-            "action_kind": action_kind,
+            "action_kind": "defense" if uid in skipped else action_kind,
             "action_title": (
+                "Пропуск действия" if uid in skipped else
                 target["hero_action_title"] if target.get("hero_action_title") else
                 "💠 Защита" if target.get("elemental_defense") else
                 (hero_combat.attack_marker(player, hero_combat.synergy_property(player, "ELEMENTAL_ATTACK", hero_combat.ATTACK)) + hero_combat.skill_title("basic")) if target.get("elemental_basic") else
@@ -4656,9 +4694,10 @@ def finish_fight_turn(game):
             comparisons.append((player, gap, players[-1]))
 
     # ===== ЗАВЕРШЕНИЕ ЭФФЕКТОВ ХОДА =====
-    run_fight_hooks(modules, "before_activation", ctx)
+    if not boss_skipped:
+        run_fight_hooks(modules, "before_activation", ctx)
 
-    for key in skill.get("persistent_buffs", []):
+    for key in (() if boss_skipped else skill.get("persistent_buffs", [])):
         activate = getattr(load_buff(key), "activate", None)
 
         if callable(activate):
@@ -4666,14 +4705,14 @@ def finish_fight_turn(game):
 
     run_fight_hooks(modules, "on_turn_end", ctx)
 
-    mana_spent = int(skill.get("mana_cost", 0))
+    mana_spent = 0 if boss_skipped else int(skill.get("mana_cost", 0))
     game["mana"] -= mana_spent
 
     run_fight_hooks(modules, "after_mana", ctx)
 
-    update_fight_enhancement(game, skill, modules)
+    update_fight_enhancement(game, {} if boss_skipped else skill, modules)
 
-    after_turn = getattr(module, "after_turn", None)
+    after_turn = None if boss_skipped else getattr(module, "after_turn", None)
 
     if after_turn:
         after_turn(ctx)
@@ -4697,7 +4736,7 @@ def finish_fight_turn(game):
             game["phase"],
             game["channel_title"] if game["phase"] == 1 else ""
         ),
-        "action": turn["action"],
+        "action": "🥴 Опьянение — пропуск действия" if boss_skipped else turn["action"],
         "skill_module": module_key,
         "skill_key": skill.get("id") or kind,        
         "skill_title_key": skill.get("thumb_key"),

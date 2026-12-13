@@ -73,10 +73,8 @@ MAINTENANCE_TEXT = (
 )
 RESUME_TEXT = "Технический ремонт завершён. Игровые процессы восстановлены."
 
-
 def runtime_db():
     return sqlite3.connect(RUNTIME_DB, timeout=15)
-
 
 def init_runtime_storage():
     # Переносим базы до запуска игрового процесса. Существующие базы в data
@@ -270,17 +268,39 @@ def blacklist_accept_update(bot, update):
     return False
 
 
+def group_has_owner(bot, chat):
+    # Проверка доступа выполняется заново перед каждой закрытой командой.
+    if chat is None or chat.type not in ("group", "supergroup"):
+        return False
+    try:
+        member = bot.get_chat_member(chat.id, OWNER_ID)
+        return member.status in ("creator", "administrator", "member") or (
+            member.status == "restricted" and bool(getattr(member, "is_member", False)))
+    except (ApiException, RequestException):
+        return False
+
 class BlacklistBot(telebot.TeleBot):
+    def owner_in_group(self, chat):
+        return group_has_owner(self, chat)
+
     def process_new_updates(self, updates):
         # Служебные команды обрабатываются до передачи событий игровым потокам.
         accepted = [update for update in updates if blacklist_accept_update(self, update)]
         accepted = [update for update in accepted if not blacklist_is_blocked(getattr(blacklist_update_user(update), "id", None))]
         if accepted:
+            sync = getattr(self, "sync_group_commands", None)
+            if sync:
+                for update in accepted:
+                    event = getattr(update, "chat_member", None) or getattr(update, "my_chat_member", None)
+                    message = getattr(update, "message", None)
+                    call = getattr(update, "callback_query", None)
+                    chat = getattr(event or message or getattr(call, "message", None), "chat", None)
+                    if chat and chat.type in ("group", "supergroup"):
+                        sync(chat, force=bool(event or getattr(message, "new_chat_members", None) or getattr(message, "left_chat_member", None)))
             super().process_new_updates(accepted)
         # Даже полностью отфильтрованная пачка должна подтверждаться polling.
         if updates:
             self.last_update_id = max(self.last_update_id, max(update.update_id for update in updates))
-
 
 def runtime_files():
     paths = {path.relative_to(ROOT_DIR).as_posix(): path for folder in ("heros", "characters")
@@ -291,7 +311,6 @@ def runtime_files():
             paths[name] = path
     return paths
 
-
 def runtime_signature():
     result = {}
     for name, path in runtime_files().items():
@@ -300,7 +319,6 @@ def runtime_signature():
         except OSError:
             result[name] = "unreadable"
     return result
-
 
 def validate_runtime_text(text):
     """Проверяет поддерживаемые Telegram HTML-теги и их закрытие."""
@@ -618,7 +636,13 @@ def runtime_supervisor():
                             runtime_request_restart(service)
                         elif message and message.from_user and message.from_user.id == OWNER_ID and (message.text or "").split(" ", 1)[0].split("@", 1)[0] == "/modules":
                             runtime_send_log(service, runtime_report())
-                        elif message and (message.text or "").split(" ", 1)[0].split("@", 1)[0] in ("/start", "/help", "/fight", "/check", "/duel", "/hp", "/me", "/rasa", "/class", "/effects", "/about", "/stat", "/info"):
+                        elif message and (command := (message.text or "").split(" ", 1)[0].split("@", 1)[0]) in ("/start", "/help", "/fight", "/check", "/duel", "/hp", "/me", "/rasa", "/class", "/effects", "/about", "/stat", "/info"):
+                            if command in ("/fight", "/check", "/about") and not group_has_owner(service, message.chat):
+                                continue
+                            if command in ("/start", "/rasa", "/class", "/effects", "/info") and message.chat.type != "private":
+                                continue
+                            if command in ("/duel", "/hp") and message.chat.type not in ("group", "supergroup"):
+                                continue
                             service.send_message(message.chat.id, MAINTENANCE_TEXT, message_thread_id=getattr(message, "message_thread_id", None))
                         elif call:
                             service.answer_callback_query(call.id, "Технический ремонт. Действия приостановлены.", show_alert=True)
@@ -1009,6 +1033,7 @@ PREMIUM_EMOJI_IDS = { # словарь premium-эмодзи
     "💢": "5213451287814780180", # боевая арли
     "🧿": "5210940355444255325",
     "💺": "5210855396696172602", # об арли
+    # Стартовый пак
     # элементы стихий
     "🔥": "5210704308336636546", # огонь
     "💫": "5217634689040299466", # магия света
@@ -1055,9 +1080,33 @@ PREMIUM_EMOJI_IDS = { # словарь premium-эмодзи
     "👹": "5224383285253155172", # последний они - закат
     "🧠": "5233312410592393590", # рафаил - владыка мудрости
     "🕳️": "5233658516236971995", # вельзевул - владыка чревоугoдия
-    # технические
+    # Пак: Дворфы и эпоха маготехнологий
+    "🍺": "", # Дворф
+    "🛢️": "", # Трактирщик
+    "⚒️": "", # Славный рудокоп
+    "🔩": "", # Техномаг
+    "🦾": "", # Техножрец
+    "🎓": "", # Новатор
+    "🧬": "", # Сосуд сознания
+    "⛰️": "", # Дварго
+    # Расовые навыки, эффекты и руны
+    "🍻": "", # Родная душа
+    "🥴": "", # Опьянение
+    "🔶": "", # Заполненная руна
+    "🔸": "", # Пустая руна
+    # Магические ядра
+    "⚙️": "", # Механическое
+    "🗿": "", # Каменное
+    "🔦": "", # Светлое
+    "🪫": "", # Тёмное
+    "🟪": "", # Теневое
+    "⬜": "", # Инь
+    "⬛": "", # Ян
+
+    # === Технические ===
     "👁️‍🗨️": "5210940355444255325", # ХХХ
     "🎲": "",
+    "🪦": "", # Шутка о балансе
     "⚠️": "5213048686170387941",
     "⏱️": "5213120794376317416", 
     "⏳": "5213331505471859696",
@@ -1614,12 +1663,12 @@ class TelegramUI:
             reported_errors.discard(game_id)
 
     # ===== СООБЩЕНИЯ И СТРАНИЦЫ АНКЕТ =====
-    def send_or_edit(self, chat_id, text, message_id=None, reply_markup=None):
+    def send_or_edit(self, chat_id, text, message_id=None, reply_markup=None, thread_id=None):
         if message_id is None:
             return self.bot.send_message(
                 chat_id,
                 text,
-                reply_markup=reply_markup
+                reply_markup=reply_markup, message_thread_id=thread_id
             )
 
         return self.bot.edit_message_text(
@@ -1716,7 +1765,7 @@ class TelegramUI:
 
         return sent_ids, control, caption_mode
 
-    def show_about_page(self, chat_id, message_id, text, keyboard, urls=(), current_media=False):
+    def show_about_page(self, chat_id, message_id, text, keyboard, urls=(), current_media=False, thread_id=None):
         urls = [asset for item in urls if (asset := self.parse_asset(item))]
         single_media = len(urls) == 1
         parts = split_about_text(text, first_limit=1024 if single_media else 3900)
@@ -1725,7 +1774,7 @@ class TelegramUI:
         if single_media:
             try:
                 control = self.send_asset(
-                    chat_id, urls[0], None,
+                    chat_id, urls[0], thread_id,
                     caption=parts[0], reply_markup=keyboard
                 )
             except (ApiException, RequestException) as error:
@@ -1737,7 +1786,7 @@ class TelegramUI:
             control = self.send_or_edit(
                 chat_id, parts[0],
                 message_id=None if current_media else message_id,
-                reply_markup=keyboard
+                reply_markup=keyboard, thread_id=thread_id
             )
 
         control_id = control.message_id
@@ -1753,13 +1802,13 @@ class TelegramUI:
         key = (chat_id, control_id)
         for part in parts[1:]:
             sent = self.bot.send_message(
-                chat_id, part,
+                chat_id, part, message_thread_id=thread_id,
                 reply_parameters=types.ReplyParameters(message_id=control_id)
             )
             self.image_messages.setdefault(key, []).append(sent.message_id)
 
         if urls and not attached:
-            media_ids, _, _ = self.send_media_bundle(chat_id, urls)
+            media_ids, _, _ = self.send_media_bundle(chat_id, urls, thread_id=thread_id)
             if media_ids:
                 self.image_messages.setdefault(key, []).extend(media_ids)
 
@@ -1778,13 +1827,78 @@ class TelegramUI:
             raise
         return True
 
-    def show_hero_page(self, chat_id, message_id, text, keyboard, images=(), current_media=False):
+    def show_hero_page(self, chat_id, message_id, text, keyboard, images=(), current_media=False, thread_id=None):
         with self.about_lock:
             if (chat_id, message_id) in self.replaced_messages:
                 return
-            return self.show_about_page(chat_id, message_id, text, keyboard, images, current_media)
+            return self.show_about_page(chat_id, message_id, text, keyboard, images, current_media, thread_id=thread_id)
 
 # ==================== ОБЩИЕ КОМАНДЫ TELEGRAM ====================
+def setup_command_scopes(bot, *, characters, profiles, game_characters, duels):
+    """Раздельные меню Telegram; закрытые команды только в группах с владельцем."""
+    def commands(rows):
+        return [types.BotCommand(name, label) for name, label in rows]
+
+    private = [("start", "Запустить бота"), ("help", "Список команд")]
+    group = [("help", "Список команд")]
+    gated = []
+    if profiles:
+        private += [("me", "Анкета героя"), ("rasa", "Выбрать расу"), ("class", "Выбрать класс"),
+                    ("effects", "Список эффектов"), ("stat", "Статистика героя")]
+        group += [("me", "Анкета героя"), ("stat", "Статистика героя")]
+    if characters or profiles:
+        gated.append(("about", "Анкеты персонажей"))
+    if game_characters:
+        gated += [("fight", "Начать бой"), ("check", "Социальная проверка")]
+    if game_characters or duels:
+        private.append(("info", "Текущие игры"))
+        group.append(("hp", "Показатели боя"))
+    if duels:
+        group.append(("duel", "Вызвать на дуэль"))
+    admin = [("file_id", "ID файла"), ("modules", "Состояние модулей"), ("restart", "Перезапуск"),
+             ("blacklist", "Чёрный список"), ("block", "Заблокировать"), ("udblock", "Разблокировать")]
+    for scope, rows in ((types.BotCommandScopeDefault(), group),
+                        (types.BotCommandScopeAllPrivateChats(), private),
+                        (types.BotCommandScopeAllGroupChats(), group),
+                        (types.BotCommandScopeChat(OWNER_ID), private + admin)):
+        try:
+            bot.set_my_commands(commands(rows), scope=scope)
+        except (ApiException, RequestException) as error:
+            print(f"Ошибка настройки списка команд: {type(error).__name__}")
+    try:
+        known = set(json.loads(runtime_get("owner_command_chats", "[]")))
+    except (ValueError, TypeError):
+        known = set()
+    checked = {}
+    lock = threading.Lock()
+
+    def sync(chat, force=False):
+        with lock:
+            now = time.monotonic()
+            if not force and now - checked.get(chat.id, -1000) < 60:
+                return
+            allowed = bot.owner_in_group(chat)
+            scope = types.BotCommandScopeChat(chat.id)
+            try:
+                if allowed and gated:
+                    if force or chat.id not in known:
+                        bot.set_my_commands(commands(group + gated), scope=scope)
+                        known.add(chat.id)
+                        runtime_set(owner_command_chats=json.dumps(sorted(known)))
+                elif chat.id in known:
+                    bot.delete_my_commands(scope=scope)
+                    known.discard(chat.id)
+                    runtime_set(owner_command_chats=json.dumps(sorted(known)))
+                checked[chat.id] = now
+            except (ApiException, RequestException) as error:
+                print(f"Ошибка настройки команд группы: {type(error).__name__}")
+    bot.sync_group_commands = sync
+    # Перепроверяем сохранённые закрытые меню после перезапуска.
+    from types import SimpleNamespace
+    for chat_id in tuple(known):
+        sync(SimpleNamespace(id=chat_id, type="supergroup"), force=True)
+
+
 def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=False, game_characters=None, refresh_resources=None, duels=None, profiles=None, session_lock=None):
     """Регистрирует общие команды один раз для всего бота."""
     game_characters = game_characters or {}
@@ -1792,14 +1906,12 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
     selection_lock = threading.Lock()
     session_lock = session_lock or threading.RLock()
 
-    def send_help(chat_id, message_id=None):
+    def send_help(chat_id, message_id=None, *, group=False, owner_present=False, thread_id=None):
         text = (
             "<u>👁️‍🗨️ХХХ: Чем я могу быть вам полезен?</u>\n\n"
             "<b>В личном чате:</b>\n"
             "/help — список команд"
         )
-        if characters or profiles:
-            text += "\n/about — анкеты персонажей"
         if heroes_enabled:
             text += (
                 "\n                            <b>Для вас:</b>\n"
@@ -1812,22 +1924,19 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
             text += "\n/stat — статистика героя"
         if duels or game_characters:
             text += "\n/info — текущие игры, переход к сообщению, выход или завершение"
-        if game_characters or duels or profiles:
-            text += "\n\n<b>В группах и темах:</b>"
+        if group:
+            text = "<u>👁️‍🗨️ХХХ: Чем я могу быть вам полезен?</u>\n\n<b>В группах и темах:</b>\n/help — список команд"
             if profiles:
-                text += "\n/stat — статистика героя"
-        if game_characters:
-            text += (
-                "\n"
-                "/fight — начать бой\n"
-                "/check — социальная проверка\n"
-                "/hp — показатели боя"
-            )
-
-        if duels:
-            text += "\n/duel — вызвать героя на дуэль ответом на его сообщение"
-            if not game_characters:
+                text += "\n/me — анкета героя\n/stat — статистика героя"
+            if owner_present:
+                if characters or profiles:
+                    text += "\n/about — анкеты персонажей"
+                if game_characters:
+                    text += "\n/fight — начать бой\n/check — социальная проверка"
+            if game_characters or duels:
                 text += "\n/hp — показатели боя"
+            if duels:
+                text += "\n/duel — вызвать героя на дуэль ответом на его сообщение"
 
         if chat_id == OWNER_ID:
             text += (
@@ -1841,7 +1950,7 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
                 "В ЛС и группах: @username, user_id или ответ на сообщение (для /block и /udblock)."
             )
 
-        ui.send_or_edit(chat_id, text, message_id=message_id)
+        ui.send_or_edit(chat_id, text, message_id=message_id, thread_id=thread_id)
 
     def command_start(message):
         if message.chat.type != "private":
@@ -1867,10 +1976,11 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
         )
 
     def command_help(message):
-        if message.chat.type != "private":
+        group = message.chat.type in ("group", "supergroup")
+        if not group and message.chat.type != "private":
             return
-
-        send_help(message.chat.id)
+        send_help(message.chat.id, group=group, owner_present=group and bot.owner_in_group(message.chat),
+                  thread_id=getattr(message, "message_thread_id", None))
 
     def character_menu_label(key, module):
         if key == "arlekhino":
@@ -2048,6 +2158,10 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
             ):
                 bot.answer_callback_query(call.id, "Выбрать персонажа может только инициатор.")
                 return
+            if not bot.owner_in_group(original.chat):
+                pending_selection.pop(token, None)
+                bot.answer_callback_query(call.id)
+                return
             action = data["action"]
             options = available_game_characters()
             module = None
@@ -2096,7 +2210,7 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
         emoji = profiles.heros.player_emoji(identity)
         return user, profile, name, emoji, main.get("text") or (content if not fields else ""), bio.get("text") or ""
 
-    def about_page(chat_id, page="menu", message_id=None, current_media=False):
+    def about_page(chat_id, page="menu", message_id=None, current_media=False, thread_id=None):
         developer = developer_data()
         keyboard = types.InlineKeyboardMarkup()
         def add(label, target):
@@ -2113,7 +2227,7 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
             with ui.about_lock:
                 if (chat_id, message_id) in ui.replaced_messages:
                     return
-                return module.show_about_menu(chat_id, message_id, current_media=current_media)
+                return module.show_about_menu(chat_id, message_id, current_media=current_media, thread_id=thread_id)
         elif developer and page in ("developer", "bio", "abilities", "battle", "social", "weaknesses"):
             user, profile, name, emoji, intro, bio = developer
             if page == "developer":
@@ -2143,18 +2257,18 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
         else:
             text = "Анкета больше недоступна."
             add("❰ К персонажам", "menu")
-        return ui.show_hero_page(chat_id, message_id, text, keyboard, current_media=current_media)
+        return ui.show_hero_page(chat_id, message_id, text, keyboard, current_media=current_media, thread_id=thread_id)
 
     def command_about(message):
-        if message.chat.type != "private":
+        if not bot.owner_in_group(message.chat):
             return
         if refresh_resources:
             refresh_resources()
-        about_page(message.chat.id)
+        about_page(message.chat.id, thread_id=getattr(message, "message_thread_id", None))
 
     def callback_common_about(call):
         message = call.message
-        if not message or message.chat.type != "private" or message.chat.id != call.from_user.id:
+        if not message or not bot.owner_in_group(message.chat):
             ui.answer_about_callback(call.id)
             return
         if refresh_resources:
@@ -2163,12 +2277,15 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
             return
         try:
             about_page(message.chat.id, call.data.split(":", 1)[1], message.message_id,
-                       current_media=getattr(message, "content_type", "text") != "text")
+                       current_media=getattr(message, "content_type", "text") != "text",
+                       thread_id=getattr(message, "message_thread_id", None))
         except ApiTelegramException as error:
             if error.error_code != 400 or "message is not modified" not in error.description.lower():
                 raise
 
     def command_game(message):
+        if not bot.owner_in_group(message.chat):
+            return
         action = telebot.util.extract_command(message.text)
         if action not in ("fight", "check"):
             return
@@ -2321,6 +2438,31 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
         if message.from_user and message.from_user.id == OWNER_ID and RUNTIME_WORKER:
             runtime_request_restart(bot)
 
+    # ===== ШУТОЧНЫЕ ТЕКСТОВЫЕ КОМАНДЫ =====
+    hero_quotes = (
+        '👁\u200d🗨ХХХ: «Герои — это просто упрямые эгоисты, которые навязывают миру своё представление о правильном финале, не спрашивая, чего хотят остальные».\n ➦ Альдебаран (Ал)  / Re:Zero',
+        '👁\u200d🗨ХХХ: «Герой справедливости не может спасти всех. Спасая одного, ты обрекаешь на гибель другого»\n➦ Кирицугу Эмия / «Судьба/Начало» (Fate/Zero)',
+        '👁\u200d🗨ХХХ: «Никто и никогда не совершал ничего исключительно ради другого и без всякой оглядки на самого себя... Самые великие жертвы приносятся из самой великой гордости».\n➦ Фридрих Ницше (пересказ его тезисов из книги «Человеческое, слишком человеческое»)',
+        '👁\u200d🗨ХХХ: «Величайшие герои мира — это законченные эгоисты. Только тот, кто жаждет славы и победы больше всего на свете, способен в решающий момент взять на себя всё».\n➦ Дзинпати Эго, аниме и манга «Синяя тюрьма: Блю Лок» (Blue Lock).',
+        '👁\u200d🗨ХХХ: «Не существует ни одного поступка, в котором бы не участвовал эгоизм; даже жертвуя жизнью, человек делает это потому, что смерть кажется ему более достойной или приятной, чем жизнь в бесчестии».\n➦ Франсуа де Ларошфуко, «Максимы и моральные размышления»',
+        '👁\u200d🗨ХХХ: «Мир полон героев, которые хотят спасти человечество только потому, что им лень спасти хотя бы одного конкретного человека рядом с собой».\n➦  Ф. М. Достоевский',
+        '👁\u200d🗨ХХХ: «Величайший эгоизм — это когда человек готов умереть за свою идею, не думая о тех, кого он оставляет в слезах».\n➦ общий афоризм',
+    )
+    balance_reply = '👁\u200d🗨ХХХ:\n🪦 ℝ.𝕀.ℙ\n<blockquote>Здесь покоится баланс игры.</blockquote>\n<i>Помним, любим, кто это?</i>\n12.11.26 — по сей день'
+
+    def joke_trigger(message):
+        return (message.text or "").strip().casefold() in (
+            "герой это?", "кто такие герои?", "баланс?", "где баланс?")
+
+    def command_joke(message):
+        query = message.text.strip().casefold()
+        text = balance_reply if query in ("баланс?", "где баланс?") else escape(random.choice(hero_quotes))
+        bot.send_message(message.chat.id, text, parse_mode="HTML",
+                         message_thread_id=getattr(message, "message_thread_id", None),
+                         reply_parameters=types.ReplyParameters(message_id=message.message_id))
+
+    bot.message_handler(content_types=["text"], chat_types=["group", "supergroup"], func=joke_trigger)(command_joke)
+
     bot.message_handler(commands=['restart'])(command_restart)
     bot.message_handler(commands=['modules'])(command_modules)
     bot.message_handler(commands=['start'])(command_start)
@@ -2328,7 +2470,7 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
     bot.message_handler(commands=['file_id'])(command_file_id)
     bot.callback_query_handler(func=lambda call: call.data == 'open_help')(callback_help)
     if characters or profiles:
-        bot.message_handler(commands=['about'], chat_types=['private'])(command_about)
+        bot.message_handler(commands=['about'], chat_types=['group', 'supergroup'])(command_about)
         bot.callback_query_handler(func=lambda call: bool(call.data) and call.data.startswith('common_about:'))(callback_common_about)
     if game_characters:
         bot.message_handler(commands=['fight', 'check'], chat_types=['group', 'supergroup'])(command_game)
@@ -2637,7 +2779,7 @@ def main():
             if heroes_enabled:
                 names.extend(("heros.db.media", "heros.lionia", "heros.wandering_light"))
             if heros is not None:
-                catalog_paths.append(heros.DESCRIPTIONS_PATH)
+                catalog_paths.extend(heros.DESCRIPTIONS_PATHS)
 
             catalog_paths.extend(path for path in runtime_files().values() if path.suffix == ".txt" and path.name != "requirements.txt")
             changed = refresh_modules(names)
@@ -2722,6 +2864,9 @@ def main():
         profiles.register(bot, ui.show_hero_page, ui.answer_about_callback, active_hero,
                           refresh_resources=reload_between_games)
 
+    setup_command_scopes(bot, characters=characters, profiles=profiles if heroes_enabled else None,
+                         game_characters=game_characters, duels=duels)
+
     _ORIGINAL_STDOUT.write(f"@{me.username} успешно запущен.\n")
     _ORIGINAL_STDOUT.flush()
 
@@ -2750,7 +2895,7 @@ def main():
         bot.infinity_polling(
             skip_pending=True,
             allowed_updates=[
-                "message", "callback_query", "my_chat_member",
+                "message", "callback_query", "my_chat_member", "chat_member",
                 "inline_query", "chosen_inline_result", "channel_post",
             ]
         )

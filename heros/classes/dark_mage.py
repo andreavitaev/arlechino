@@ -44,7 +44,8 @@ def transfer(source, target, amount, report, number):
 
 
 def combat_hit(player, opponent, action, gap, report, number):
-    if action.element != "dark_magic" or opponent["hp"] <= 0:
+    if (action.element != "dark_magic" or opponent["hp"] <= 0
+            or h.race_property(opponent, "MANA_EFFECT_IMMUNE", False)):
         return
     max_marks, rate = mark_parameters(player)
     key = str(player["id"])
@@ -66,6 +67,9 @@ def combat_hit(player, opponent, action, gap, report, number):
 
 def dark_tick(target, participants, number, reports):
     marks = target.get("dark_marks", {})
+    if h.race_property(target, "MANA_EFFECT_IMMUNE", False):
+        marks.clear()
+        return
     owners = {str(p["id"]): p for p in participants if p is not target and "race_key" in p}
     for key, mark in list(marks.items()):
         source = owners.get(key)
