@@ -57,8 +57,6 @@ BOT_TOKEN, OWNER_ID = load_config()
 ROOT_DIR = Path(__file__).resolve().parent
 
 # ==================== КОНТРОЛЬ МОДУЛЕЙ И ТЕХНИЧЕСКИЙ РЕМОНТ ====================
-# Основной процесс не загружает игровые модули и не держит игровые объекты.
-# Рабочий процесс можно заменить, сохранив зафиксированные SQLite-сессии.
 DATA_DIR = ROOT_DIR / "data"
 RUNTIME_DB = DATA_DIR / "runtime_state.sqlite3"
 RUNTIME_WORKER = "--runtime-worker" in sys.argv
@@ -77,8 +75,6 @@ def runtime_db():
     return sqlite3.connect(RUNTIME_DB, timeout=15)
 
 def init_runtime_storage():
-    # Переносим базы до запуска игрового процесса. Существующие базы в data
-    # имеют приоритет; SQLite backup включает зафиксированные записи WAL.
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     character_dir = ROOT_DIR / "characters" / "arlekhino"
     migrations = {
@@ -142,7 +138,6 @@ BLACKLIST_COMMANDS = {"/blacklist", "/block", "/udblock"}
 
 
 def blacklist_update_user(update):
-    # Проверяем автора обновления, а не автора сообщения в callback или reply.
     for field in ("message", "edited_message", "callback_query", "inline_query",
                   "chosen_inline_result", "my_chat_member", "chat_member", "chat_join_request",
                   "channel_post", "edited_channel_post", "shipping_query", "pre_checkout_query"):
@@ -214,7 +209,6 @@ def blacklist_command(bot, message, command, argument):
         with closing(runtime_db()) as db:
             row = db.execute("SELECT user_id FROM runtime_users WHERE username=?", (argument[1:],)).fetchone()
         uid = row[0] if row else None
-        # Ответ на сообщение тоже позволяет установить ID, даже если имя ещё неизвестно.
         if uid is None and target and (getattr(target, "username", None) or "").lower() == argument[1:].lower():
             uid = target.id
         if uid is None:
@@ -229,7 +223,6 @@ def blacklist_command(bot, message, command, argument):
         reply("Владельца бота нельзя внести в чёрный список.")
         return
     with closing(runtime_db()) as db, db:
-        # Ответ может содержать старое имя; не заменяем им уже известные данные.
         if target and target.id == uid and getattr(target, "username", None):
             db.execute("INSERT OR IGNORE INTO runtime_users(user_id,username) VALUES (?,?)", (uid, target.username.lower()))
         if command == "/block":
@@ -267,9 +260,7 @@ def blacklist_accept_update(bot, update):
         print(f"Ошибка ответа чёрного списка: {type(error).__name__}")
     return False
 
-
 def group_has_owner(bot, chat):
-    # Проверка доступа выполняется заново перед каждой закрытой командой.
     if chat is None or chat.type not in ("group", "supergroup"):
         return False
     try:
@@ -284,7 +275,6 @@ class BlacklistBot(telebot.TeleBot):
         return group_has_owner(self, chat)
 
     def process_new_updates(self, updates):
-        # Служебные команды обрабатываются до передачи событий игровым потокам.
         accepted = [update for update in updates if blacklist_accept_update(self, update)]
         accepted = [update for update in accepted if not blacklist_is_blocked(getattr(blacklist_update_user(update), "id", None))]
         if accepted:
@@ -298,7 +288,6 @@ class BlacklistBot(telebot.TeleBot):
                     if chat and chat.type in ("group", "supergroup"):
                         sync(chat, force=bool(event or getattr(message, "new_chat_members", None) or getattr(message, "left_chat_member", None)))
             super().process_new_updates(accepted)
-        # Даже полностью отфильтрованная пачка должна подтверждаться polling.
         if updates:
             self.last_update_id = max(self.last_update_id, max(update.update_id for update in updates))
 
@@ -341,20 +330,17 @@ def validate_runtime_text(text):
     if parser.stack:
         raise ValueError(f"Незакрытый HTML-тег <{parser.stack[-1]}>")
 
-
 def runtime_mark(path, status, detail="", digest=None):
     with closing(runtime_db()) as db, db:
         db.execute("INSERT INTO runtime_modules(path,digest,status,detail) VALUES (?,?,?,?) "
                    "ON CONFLICT(path) DO UPDATE SET digest=COALESCE(excluded.digest,runtime_modules.digest),status=excluded.status,detail=excluded.detail",
                    (path, digest, status, str(detail).replace(BOT_TOKEN, "[BOT_TOKEN]")[:400]))
 
-
 def runtime_preflight():
     """Проверка исходников без запуска Telegram-обработчиков."""
     paths = runtime_files()
     with closing(runtime_db()) as db:
         known = {row[0] for row in db.execute("SELECT path FROM runtime_modules")}
-    # Убираем старые имена только для действительно переименованных ресурсов.
     old_names = {name for name in known - paths.keys()
                  if name.startswith("characters/arlekhino/data/")
                  and name.replace("/data/", "/resources/", 1) in paths}
@@ -410,8 +396,6 @@ def runtime_verify_loaded(heros, profiles, duels, characters, channel_modules):
         else:
             module = sys.modules.get(module_name)
             valid = isinstance(module, ModuleType)
-            # Для игровых ресурсов загрузчик фиксирует контрольную сумму даже при ошибке;
-            # в новом процессе отсутствует прежняя версия, поэтому None означает отказ.
         runtime_mark(name, "active" if valid else "disabled", "" if valid else "Не загружен или не прошёл проверку")
         if not valid:
             errors.append(name)
@@ -420,7 +404,6 @@ def runtime_verify_loaded(heros, profiles, duels, characters, channel_modules):
     for name in runtime_files():
         if name.endswith(".txt") or name in ("main.py", "config.py"):
             runtime_mark(name, "active" if name not in ("requirements.txt", "config.py") else "checked")
-
 
 def runtime_report():
     labels = {"active": "работает", "checked": "проверен, не запущен", "disabled": "отключён", "missing": "нет файла", "paused": "приостановлен"}
@@ -621,7 +604,6 @@ def runtime_supervisor():
                 runtime_set(maintenance="0", repair_module="")
             if worker is None and runtime_get("maintenance") == "1":
                 runtime_chat_notices(service)
-                # Только служебные ответы. Игровые сообщения, отправленные при ремонте, не применяются.
                 try:
                     updates = service.get_updates(offset=offset, timeout=2, long_polling_timeout=1,
                                                   allowed_updates=["message", "callback_query", "inline_query"])
@@ -651,7 +633,6 @@ def runtime_supervisor():
                 except (ApiException, RequestException):
                     pass
             elif worker is not None and runtime_get("phase") == "ready":
-                # Досылаем уведомление о восстановлении, если сеть была недоступна.
                 runtime_chat_notices(service, resume=True)
             time.sleep(2)
     finally:
@@ -660,7 +641,6 @@ def runtime_supervisor():
             runtime_checkpoint()
         except (sqlite3.Error, OSError, ValueError):
             pass
-
 
 # ===== ЗАГРУЗКА И HOT RELOAD МОДУЛЕЙ =====
 _HOT_RELOAD_STAMPS = {}
@@ -685,7 +665,6 @@ def load_optional_module(name, *, refresh=False):
             return None
 
     old_module = sys.modules.get(name)
-    # Игровые функции только читают опубликованную версию. Новые файлы и изменения подключаются исключительно при refresh=True.
     if not refresh or not path.is_file():
         return old_module
 
@@ -695,7 +674,6 @@ def load_optional_module(name, *, refresh=False):
         stamp = blake2s(source).digest()
         if stamp == _HOT_RELOAD_STAMPS.get(name):
             return old_module
-        # Не повторяем уведомление для одного и того же ошибочного содержимого.
         _HOT_RELOAD_STAMPS[name] = stamp
         code = compile(source, str(path), "exec")
         package = importlib.import_module(parent)
@@ -705,7 +683,6 @@ def load_optional_module(name, *, refresh=False):
         try:
             exec(code, new_module.__dict__)
 
-            # Проверка контракта конкретного типа модуля.
             dictionaries, functions = (), ()
             if name == "heros.db.media":
                 dictionaries, functions = ("HERO_THUMBNAILS",), ("hero_thumbnail",)
@@ -730,8 +707,6 @@ def load_optional_module(name, *, refresh=False):
             else:
                 dictionaries = ("EFFECT",)
 
-            # Сохраняем ранее существовавшие словари и публичные функции:
-            # вызовы из ядра и других навыков не должны потерять свой интерфейс.
             if old_module is not None:
                 dictionaries += tuple(
                     key for key, value in vars(old_module).items()
@@ -1081,9 +1056,9 @@ PREMIUM_EMOJI_IDS = { # словарь premium-эмодзи
     "🧠": "5233312410592393590", # рафаил - владыка мудрости
     "🕳️": "5233658516236971995", # вельзевул - владыка чревоугoдия
     # Пак: Дворфы и эпоха маготехнологий
-    "🍺": "", # Дворф
-    "🛢️": "", # Трактирщик
-    "⚒️": "", # Славный рудокоп
+    "🍺": "5258460728305713139", # Дворф
+    "🛢️": "5258274571538183145", # Трактирщик
+    "⚒️": "5260240657242431833", # Славный рудокоп
     "🔩": "", # Техномаг
     "🦾": "", # Техножрец
     "🎓": "", # Новатор
@@ -1201,9 +1176,7 @@ def premium_emoji_stickers(bot):
         _PREMIUM_STICKERS_NEXT_CHECK = time.monotonic() + 3600
         return _PREMIUM_STICKERS
 
-
 def premium_warning(message, error=None):
-    # Не пишем в журнал токен, текст сообщения или URL запроса.
     detail = getattr(error, "description", type(error).__name__) if error else ""
     key = (message, detail)
     if key not in _PREMIUM_WARNED:
@@ -1211,7 +1184,6 @@ def premium_warning(message, error=None):
             _PREMIUM_WARNED.clear()
         _PREMIUM_WARNED.add(key)
         print(f"Premium-эмодзи: {message}" + (f" — {detail}" if detail else ""))
-
 
 def premiumize_html_text(text, stickers=None):
     def replace_emoji(match):
@@ -1298,8 +1270,6 @@ def premium_telegram_method(bot, method, field, channel_ids):
             and str(parse_mode).upper() == "HTML"
         )
         plain = _PREMIUM_TAGS.sub("", text) if is_html else text
-        # Сначала проверяем, нужна ли подстановка. Не обращаемся к API
-        # для сообщений без эмодзи или без права на их использование.
         converted = premiumize_html_text(text) if is_html else text
         keyboard = premiumize_keyboard(markup)
         if converted == plain and keyboard is markup:
@@ -1330,7 +1300,6 @@ def premium_telegram_method(bot, method, field, channel_ids):
             if not (text_changed or keyboard_changed):
                 raise
             premium_warning(f"{method.__name__}: отказ Telegram", error)
-            # Ошибка кнопки не должна лишать премиум-эмодзи весь текст.
             if keyboard_changed and text_changed:
                 values["reply_markup"] = markup
                 try:
@@ -1339,7 +1308,6 @@ def premium_telegram_method(bot, method, field, channel_ids):
                     if retry_error.error_code != 400 or "message is not modified" in retry_error.description.lower():
                         raise
                     premium_warning(f"{method.__name__}: отказ без premium-кнопок", retry_error)
-                    # И наоборот: сохраняем кнопки, если ошибка в тексте.
                     values[field] = plain
                     values["reply_markup"] = keyboard
                     try:
@@ -1352,7 +1320,6 @@ def premium_telegram_method(bot, method, field, channel_ids):
             if keyboard_changed:
                 values["reply_markup"] = markup
             return invoke(*bound.args, **bound.kwargs)
-        # Telegram иногда принимает запрос, но удаляет custom_emoji из результата.
         if text_changed and result is not True and result is not None:
             entities = getattr(result, entities_field, None)
             expected = set(re.findall(r'<tg-emoji\s+emoji-id="([0-9]+)"', converted))
@@ -1425,7 +1392,6 @@ def split_about_text(text, first_limit=3900):
     return parts
 
 # ==================== ОБЩАЯ СИСТЕМА МЕДИА И АНКЕТ ====================
-# Формат текстовых вложений: HTTPS или ("тип", "file_id").
 _MEDIA_TEXT = re.compile(r"""\(\s*["'][^\r\n()]*\)|https://[^\s,\]{}"'<>]+""")
 
 class TelegramUI:
@@ -1519,7 +1485,6 @@ class TelegramUI:
             try:
                 content = path.read_text(encoding="utf-8-sig").strip()
             except FileNotFoundError:
-                # Не убираем действующий каталог из-за временной замены файла.
                 content = self.catalog_texts.get(path, "")
             except (OSError, UnicodeError) as error:
                 print(f"Ошибка чтения {path}: {error}")
@@ -1893,11 +1858,9 @@ def setup_command_scopes(bot, *, characters, profiles, game_characters, duels):
             except (ApiException, RequestException) as error:
                 print(f"Ошибка настройки команд группы: {type(error).__name__}")
     bot.sync_group_commands = sync
-    # Перепроверяем сохранённые закрытые меню после перезапуска.
     from types import SimpleNamespace
     for chat_id in tuple(known):
         sync(SimpleNamespace(id=chat_id, type="supergroup"), force=True)
-
 
 def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=False, game_characters=None, refresh_resources=None, duels=None, profiles=None, session_lock=None):
     """Регистрирует общие команды один раз для всего бота."""
@@ -2297,7 +2260,6 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
             return
         if refresh_resources:
             refresh_resources()
-        # От имени канала — без меню, только для авторизованного персонажа.
         if getattr(message, "sender_chat", None) is not None:
             for module in game_characters.values():
                 context = module.game_request_context(message)
@@ -2365,8 +2327,6 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
         cid, mid = game["chat_id"], game.get("message_id")
         chat_title = game.get("chat_title") or f"Чат {cid}"
         username = None
-        # У старых игр название могло не сохраняться; для обычной группы
-        # ссылка возможна только при наличии публичного имени чата.
         if not game.get("chat_title") or not str(cid).startswith("-100"):
             try:
                 chat = bot.get_chat(cid)
@@ -2454,7 +2414,7 @@ def register_common_commands(bot, ui, *, read_start, characters, heroes_enabled=
         '👁\u200d🗨ХХХ: «Мир полон героев, которые хотят спасти человечество только потому, что им лень спасти хотя бы одного конкретного человека рядом с собой».\n➦  Ф. М. Достоевский',
         '👁\u200d🗨ХХХ: «Величайший эгоизм — это когда человек готов умереть за свою идею, не думая о тех, кого он оставляет в слезах».\n➦ общий афоризм',
     )
-    balance_reply = '👁\u200d🗨ХХХ:\n🪦 ℝ.𝕀.ℙ\n<blockquote>Здесь покоится баланс игры.</blockquote>\n<i>Помним, любим, кто это?</i>\n12.11.26 — по сей день'
+    balance_reply = '🪦 ℝ.𝕀.ℙ\n<blockquote>Здесь покоится баланс игры.</blockquote>\n<i>Помним, любим, кто это?</i>\n12.11.26 — по сей день'
 
     def joke_trigger(message):
         return (message.text or "").strip().casefold() in (
@@ -2684,7 +2644,6 @@ def main():
     runtime_set(bot_username=me.username or "")
     ui = TelegramUI(bot)
 
-    # Необязательные персонажи в characters/<имя>/<имя>.py.
     characters, channel_modules = {}, {}
     for path in sorted((ROOT_DIR / "characters").glob("*")):
         key = path.name
@@ -2764,8 +2723,6 @@ def main():
                 if game and (game.get("turn") or game["status"] == "waiting_dice"):
                     return False
 
-            # Сканирование только разрешённых файлов. Новые персонажи, ядро
-            # и каналы подключаются при следующем запуске бота.
             names = []
             catalog_paths = []
             for key, module in characters.items():
@@ -2791,8 +2748,6 @@ def main():
             changed = refresh_modules(names)
             changed |= ui.refresh_catalogs(catalog_paths)
 
-            # Модули персонажей хранят прямые ссылки на медиабиблиотеки.
-            # Обновляем ссылки только после успешной публикации новой версии.
             hero_media = load_optional_module("heros.db.media") if heros is not None else None
             for key, module in characters.items():
                 module.media_settings = load_optional_module(f"characters.{key}.resources.media")
@@ -2803,7 +2758,6 @@ def main():
                 duels.PENDING_INLINE.clear()
             return changed
 
-    # Первичное подключение ресурсов до восстановления сохранённых игр.
     reload_between_games()
 
     def read_start():
@@ -2829,8 +2783,6 @@ def main():
             print(f"Ошибка базы персонажа {key}: {error}")
             game_characters.pop(key)
 
-    # Дуэли используют ту же БД героев и блокировку, что и игры персонажей.
-    # Интерфейс дуэлей подключается только после восстановления общей БД.
     if heroes_enabled:
         candidate = load_optional_module("heros.duels")
         if candidate is not None:
