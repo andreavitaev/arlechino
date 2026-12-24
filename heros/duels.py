@@ -1083,7 +1083,7 @@ def _fight_callback(call, original, action):
             answer(call.id, 'Начать может только инициатор.')
             return
         game['status'] = 'active'
-        game['actor_id'] = _next_actor(game, 1)
+        game['actor_id'] = _next_actor(game, random_choice([1, 2]))
     elif action in ('stop', 'leave'):
         _membership_callback(call, game, action)
         return
@@ -1712,16 +1712,21 @@ def _resolve_fight(game):
     for uid, rec in records.items():
         if rec.get('elemental_defense') and uid not in state['elemental_defenders']:
             state['elemental_defenders'].append(uid)
+    # Внутри общего хода стороны чередуются.
     preferred = 3 - actor['side']
     next_actor = _next_actor(game, preferred) if state['group'] else None
+    
     alive = {p['side'] for p in game['players'] if p['hp'] > 0}
     completed = next_actor is None or len(alive) < 2
+    
     _record_fight_action(game, ctx, records, raw, totals, light, completed=completed)
+    
     if completed:
+        # Новый общий ход: случайная инициатива сторон.
         game.pop('fight_round', None)
-        next_actor = _next_actor(game, preferred)
+        next_actor = _next_actor(game, random_choice([1, 2]))
+    
     _advance_fight(game, next_actor, completed=completed)
-
 
 def _end_fight_turn(game, ctx, light, reports, effects_by_player):
     """Периодические эффекты и содержание эволюций — один раз за общий ход."""
@@ -1753,9 +1758,8 @@ def _end_fight_turn(game, ctx, light, reports, effects_by_player):
             heros.crystal_turn_end(p, report, blocked=blocked)
             heros.race_call(p, "exhaustion", p, report)
         heros.kitsune_turn_end(p, number, report, blocked=blocked)
-        heros.samurai_debt_tick(p, before['debt'], report)
+        heros.samurai_debt_tick(p, before['debt'], report, number=number)
     heros.combat_end(game, number, reports)
-
 
 def _record_fight_action(game, ctx, records, raw, totals, light, *, completed, end_only=False):
     number = game['round_number']

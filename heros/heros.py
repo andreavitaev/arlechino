@@ -1526,9 +1526,11 @@ def samurai_roll(player, roll):
     return module.samurai_roll(player, roll) if module is not None else roll
 
 
-def samurai_debt_tick(player, before, report):
+def samurai_debt_tick(player, before, report, number=None):
     module = synergy_module(player, "samurai")
-    return module.samurai_debt_tick(player, before, report) if module is not None else None
+    return module.samurai_debt_tick(
+        player, before, report, number=number
+    ) if module is not None else None
 
 
 def apply_samurai_bleed(player, recipient, number, report):

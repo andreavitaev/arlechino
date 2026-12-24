@@ -19,8 +19,6 @@ TEXTS = {
     'profile_zen_power': 'Базовый урон 5 (Инь) / 30 (Ян)',
 }
 
-
-
 def kitsune_failed_attack(player, action, report, number):
     if not h.is_kitsune(player) or player["hp"] <= 0 or not action:
         return
@@ -33,7 +31,7 @@ def kitsune_failed_attack(player, action, report, number):
             player["kitsune_yin_penalty_turn"] = number + 1
             report["kitsune_yin_penalty_applied"] = True
         if yang:
-            loss = max(0, player["hp"] - 1)
+            loss = max(0, player["hp"] - 1) 
             h.lose_hp(player, loss)
             report["kitsune_yang_cost"] = loss
         return

@@ -43,13 +43,28 @@ def samurai_oni_ready(player):
 def samurai_roll(player, roll):
     return roll + int(h.is_samurai(player) and player["hp"] == 1)
 
-def samurai_debt_tick(player, before, report):
-    # Расход HP начинается со следующего хода после заполнения шкалы.
+def samurai_debt_tick(player, before, report, number=None):
+    # Самоурон начинается со следующего общего хода
+    # после первого достижения максимального Долга жизни.
     current = samurai_debt(player)
-    if player["hp"] > 1 and before == current == SAMURAI_DEBT_MAX:
-        loss = min(5, player["hp"] - 1)
-        h.lose_hp(player, loss)
-        report["samurai_debt_damage"] = loss
+
+    if number is None:
+        if player["hp"] > 1 and before == current == SAMURAI_DEBT_MAX:
+            loss = min(5, player["hp"] - 1)
+            h.lose_hp(player, loss)
+            report["samurai_debt_damage"] = loss
+    elif current < SAMURAI_DEBT_MAX:
+        player.pop("samurai_debt_full_turn", None)
+    else:
+        full_turn = player.get("samurai_debt_full_turn")
+
+        if full_turn is None:
+            player["samurai_debt_full_turn"] = number
+        elif number > full_turn and player["hp"] > 1:
+            loss = min(5, player["hp"] - 1)
+            h.lose_hp(player, loss)
+            report["samurai_debt_damage"] = loss
+
     if h.is_samurai(player) and current != before:
         report["samurai_debt_change"] = current - before
 
@@ -136,7 +151,11 @@ def select_action(player, mode, actions):
         return next((a for a in h.class_property(player, "ACTIONS", ()) if a.key == "veil" and h.skill_title("assassin_veil")), None)
     return next((action for action in actions if action.key == mode), None)
 
-STATE_KEYS = ('samurai_debt', 'samurai_debt_character_turn')
+STATE_KEYS = (
+    'samurai_debt',
+    'samurai_debt_character_turn',
+    'samurai_debt_full_turn',
+)
 
 # ==================== ИНТЕРФЕЙС МОДУЛЯ ====================
 EFFECT = {
