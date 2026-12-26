@@ -1526,11 +1526,14 @@ def samurai_roll(player, roll):
     return module.samurai_roll(player, roll) if module is not None else roll
 
 
-def samurai_debt_tick(player, before, report, number=None):
+def samurai_debt_tick(player, before, report, *, next_turn=None):
     module = synergy_module(player, "samurai")
-    return module.samurai_debt_tick(
-        player, before, report, number=number
-    ) if module is not None else None
+    if module is not None:
+        handler = module.samurai_debt_tick
+        if next_turn is not None and "next_turn" in signature(handler).parameters:
+            return handler(player, before, report, next_turn=next_turn)
+        return handler(player, before, report)
+    return None
 
 
 def apply_samurai_bleed(player, recipient, number, report):

@@ -470,10 +470,13 @@ def _leave_fight(game, original, ids, *, reason=None):
         return True
     turn = game.get('turn') or {}
     actor_left = game.get('actor_id') in ids
-    affected = actor_left or turn.get('target_id') in ids or any(
+    group_reset = _group_turn(original) and bool(turn or game.get('rolls'))
+    affected = group_reset or actor_left or turn.get('target_id') in ids or any(
         item.get('recipient') in ids for item in turn.get('actions', {}).values())
     if affected:
-        if actor_left:
+        if group_reset:
+            game['actor_id'] = _next_actor(game, actor['side'] if actor else 1)
+        elif actor_left:
             game['actor_id'] = _next_actor(game, actor['side'])
             if game['actor_id'] is None and game.get('fight_round', {}).get('acted'):
                 for remaining in game['players']:
@@ -631,7 +634,7 @@ def callback(call):
             try:
                 if game["type"] == "fight":
                     game.update(status="lobby", phase=2, turn=None,
-                                actor_id=None, hp_messages=[])
+                                actor_id=None, hp_messages=[], group_turns_v2=True)
                     for p in game["players"]:
                         heros.prepare_player(p, 2, entering=True, game=game)
                 if not save_session(game):
@@ -730,9 +733,43 @@ def _roll_state(game, uid):
         return "🎲 бросок..."
     return f'🎲 {game["rolls"][key]}'
 
+def _group_turn(game):
+    """Новый общий ход: все живые герои выбирают одно действие независимо."""
+    return (game.get("type") == "fight" and game.get("group_turns_v2", False)
+            and len(game["players"]) > 2)
+
+
+def _group_targets(game, uid):
+    targets = (game.get("turn") or {}).get("targets", {}).get(str(uid))
+    return tuple(targets) if isinstance(targets, list) else (targets,) if targets is not None else ()
+
+
+def _group_actions_ready(game):
+    living = {p["id"]: p["side"] for p in game["players"] if p["hp"] > 0}
+    return bool(living) and all(
+        str(uid) in game["rolls"] and _group_targets(game, uid)
+        and all(target in living and living[target] != side for target in _group_targets(game, uid))
+        for uid, side in living.items()
+    )
+
+
+def _counter_rolls(game):
+    """Для невзаимной атаки нужен отдельный кубик цели; взаимные кубики сравниваются напрямую."""
+    return [(p["id"], target, f'counter:{p["id"]}:{target}')
+            for p in game["players"] if p["hp"] > 0
+            for target in _group_targets(game, p["id"])
+            if p["id"] not in _group_targets(game, target)]
+
+
 def _ready(game):
-    expected = ([str(p["id"]) for p in game["players"]] if game["type"] == "check"
-                else [str(game["actor_id"]), str((game.get("turn") or {}).get("target_id"))])
+    if _group_turn(game):
+        if not _group_actions_ready(game):
+            return False
+        expected = [str(p["id"]) for p in game["players"] if p["hp"] > 0]
+        expected.extend(key for _, _, key in _counter_rolls(game))
+    else:
+        expected = ([str(p["id"]) for p in game["players"]] if game["type"] == "check"
+                    else [str(game["actor_id"]), str((game.get("turn") or {}).get("target_id"))])
     return all(uid in game["rolls"] and game.get("roll_due", {}).get(uid, 0) <= time.time()
                for uid in expected)
 
@@ -789,7 +826,7 @@ def check_dice(message):
             return True
         value = message.dice.value
         uid = str(user.id)
-        if uid in game["rolls"] or type(value) is not int or not 1 <= value <= 6:
+        if (uid in game["rolls"] and not _group_turn(game)) or type(value) is not int or not 1 <= value <= 6:
             return True
         if game["type"] == "fight":
             _fight_dice(message, deepcopy(game), user)
@@ -969,13 +1006,19 @@ def _fight_effect_lines(player, completed_turn):
 def _fight_text(game):
     blocks = ['<b>⚔️ Дуэль — битва</b>']
     if game['round_history']:
-        blocks.append(_fight_round_lines(game['round_history'][-1], brief=True))
+        if _group_turn(game) and game['round_history'][-1].get('group_summary') is not None:
+            last = game['round_history'][-1]['number']
+            summary = [line for item in game['round_history'] if item['number'] == last
+                       for line in item.get('group_summary', [])]
+            blocks.append(f'<b>Ход {last} — результат</b>\n<blockquote expandable>' + '\n'.join(summary) + '</blockquote>')
+        else:
+            blocks.append(_fight_round_lines(game['round_history'][-1], brief=True))
     if game['status'] == 'lobby':
         blocks.append('<b>Подготовка к битве</b>')
     else:
         state = game.get('fight_round', {})
         step = len(state.get('acted', [])) + 1
-        suffix = f' · действие {step}' if state.get('group') or len(game['players']) > 2 else ''
+        suffix = f' · действие {step}' if not _group_turn(game) and (state.get('group') or len(game['players']) > 2) else ''
         blocks.append(f'<b>Ход {game["round_number"]}{suffix}</b>')
     turn = game.get('turn') or {}
     for side in (1, 2):
@@ -983,14 +1026,23 @@ def _fight_text(game):
         lines = [f'<b>Сторона {side} ({len(players)}/3)</b>']
         for p in players:
             uid = p['id']
-            active = uid == game.get('actor_id') or uid == turn.get('target_id')
+            grouped = _group_turn(game) and game['status'] != 'lobby'
+            active = grouped or uid == game.get('actor_id') or uid == turn.get('target_id')
             pending = p['hp'] > 0 and active and str(uid) not in game['rolls']
-            current = pending and (uid == game.get('actor_id') or str(game.get('actor_id')) in game['rolls'])
+            current = pending and (grouped or uid == game.get('actor_id') or str(game.get('actor_id')) in game['rolls'])
             marker = '➤ ' if current else ''
             roll = 'пал' if p['hp'] <= 0 else _roll_state(game, uid) if active else ('действие выполнено' if uid in game.get('fight_round', {}).get('acted', []) else '—')
             body = [f'{marker}{heros.player_label(p)} | {roll}',
                     f'𝐇𝐏: {p["hp"]} / {p["max_hp"]}',
                     heros.resource_line(p)]
+            if grouped:
+                targets = _group_targets(game, uid)
+                if len(targets) > 1:
+                    body.append('Цель: все противники')
+                elif targets:
+                    target = _hero(game, targets[0])
+                    if target is not None:
+                        body.append(f'Цель: {heros.player_label(target)}')
             effects = _fight_effect_lines(p, game['round_number'] - 1)
             if effects:
                 body.extend(['', *effects])
@@ -998,6 +1050,20 @@ def _fight_text(game):
         blocks.append('\n'.join(lines))
     if game['status'] == 'lobby':
         blocks.append('Можно вступить в любую сторону. Инициатор запускает битву.')
+    elif _group_turn(game):
+        if _group_actions_ready(game):
+            counters = _counter_rolls(game)
+            if counters:
+                lines = ['<b>Кубики противодействия</b>']
+                for attacker_id, target_id, key in counters:
+                    source, target = _hero(game, attacker_id), _hero(game, target_id)
+                    lines.append(f'{heros.player_label(target)} против {heros.player_label(source)}: {_roll_state(game, key)}')
+                lines.append('Защитный кубик: ответь 🎲 на сообщение атакующего противника.')
+                blocks.append('\n'.join(lines))
+            else:
+                blocks.append('Все действия выбраны. Ожидается результат хода.')
+        else:
+            blocks.append('Все живые герои выбирают по одному действию. Ответь 🎲 или навыком противнику для выбора цели. Без цели точечная атака выбирает случайного противника, массовая — всех.')
     elif turn.get('target_id'):
         actor, enemy = _hero(game, game['actor_id']), _hero(game, turn['target_id'])
         blocks.append(f'{heros.player_label(actor)} против {heros.player_label(enemy)}.\n'
@@ -1083,7 +1149,7 @@ def _fight_callback(call, original, action):
             answer(call.id, 'Начать может только инициатор.')
             return
         game['status'] = 'active'
-        game['actor_id'] = _next_actor(game, random_choice([1, 2]))
+        game['actor_id'] = _next_actor(game, 1)
     elif action in ('stop', 'leave'):
         _membership_callback(call, game, action)
         return
@@ -1120,6 +1186,8 @@ def _can_act(game, uid):
     player = _hero(game, uid)
     if game['type'] != 'fight' or game['status'] == 'lobby' or not player or player['hp'] <= 0 or str(uid) in game['rolls']:
         return False
+    if _group_turn(game):
+        return True
     turn = game.get('turn') or {}
     return uid == game.get('actor_id') or (uid == turn.get('target_id') and str(game['actor_id']) in game['rolls'])
 
@@ -1191,9 +1259,13 @@ def inline_skills(query, game_id=None):
         if synergy and item['kind'] in ('attack', 'heal'):
             suffix = item['key'] if getattr(synergy, "TRANSFORMATION", False) else item['mode']
             thumb = f'{synergy.thumbnail_key}_{suffix}'
+        description = item.get('description', '') if social else heros.choice_description(
+            player, item, action_choice=item['kind'] in ('attack', 'heal'))
+        if _group_turn(game) and item['kind'] == 'attack':
+            scope = 'Массовая атака' if _mass_attack(player, item['mode']) else 'Точечная атака'
+            description = f'{scope}. {description}' if description else scope
         results.append(types.InlineQueryResultArticle(id=token, title=item['title'],
-            description=(item.get('description', '') if social else heros.choice_description(
-                player, item, action_choice=item['kind'] in ('attack', 'heal')))[:140],
+            description=description[:140],
             input_message_content=types.InputTextMessageContent('<b>Открыть показатели битвы?</b>' if item['kind'] == 'hp' else '<b>Применить навык?</b>' + (f'\n\n{escape(action)}' if social and action else ''), parse_mode='HTML'),
             reply_markup=keyboard, thumbnail_url=media.hero_thumbnail(thumb) if media else None))
     return results
@@ -1212,14 +1284,83 @@ def _reply_player(message, game):
     user = _person(reply)
     return _hero(game, user.id) if user else None
 
+# ==================== ОБЛАСТЬ ДЕЙСТВИЯ АТАК В ГРУППОВОЙ ДУЭЛИ ====================
+# Указаны только массовые атаки (ключи навыков Action.key).
+# Остальные атакующие навыки точечные. None означает все атакующие навыки.
+GROUP_MASS_ATTACKS_BY_CLASS = {
+    'none': {'burst'},
+    'warrior': {'slash', 'blade'},
+    'mage': {'wave', 'storm'},
+    'dark_mage': {'wave'},
+    'cleric': set(),
+    'assassin': set(),
+}
+GROUP_MASS_ATTACKS_BY_SYNERGY = {
+    'samurai': {'cut', 'veil', 'oni'},
+    'paladin': None,
+    'berserker': None,
+    'kitsune': {'blade'},
+    'druid': {'spark', 'wave', 'storm'},
+    'swamp_mage': {'ray'},
+    'mercenary': set(),  # При Кровожадности 3/3 все доступные атаки массовые.
+}
+MERCENARY_MASS_THRESHOLD = 3
+
+
+def _mass_attack(player, mode):
+    _, kind = heros.profile_keys(player)
+    synergy = heros.player_synergy(player)
+    key = synergy.KEY if synergy else ''
+    if key == 'mercenary' and player.get('mercenary_beast', 0) >= MERCENARY_MASS_THRESHOLD:
+        return True
+    modes = GROUP_MASS_ATTACKS_BY_SYNERGY.get(key, GROUP_MASS_ATTACKS_BY_CLASS.get(kind, set()))
+    return modes is None or mode in modes
+
+
+def _group_selection(game, player, reply_id, *, support=False, item=None, commit=False):
+    """Явная цель важнее области атаки; точечная без цели выбирает случайную допустимую."""
+    enemies = _team(game, player, enemies=True, alive=True)
+    fixed = _group_targets(game, player['id'])
+    if fixed:
+        if reply_id not in (None, player['id'], *fixed) and not support:
+            return []
+        # Массовый навык, подтверждённый без цели, можно сузить ответом
+        # на конкретного противника до своего основного броска.
+        if commit and not support and reply_id in fixed:
+            return [p for p in enemies if p['id'] == reply_id]
+        return [p for p in enemies if p['id'] in fixed]
+    if reply_id is not None and reply_id != player['id']:
+        target = next((p for p in enemies if p['id'] == reply_id), None)
+        if target:
+            return [target]
+        if not support:
+            return []
+    if commit and not support:
+        mode = item['mode'] if item else 'basic'
+        if not _mass_attack(player, mode):
+            # Случайный выбор только из целей, для которых этот навык доступен
+            # (например, Висцеральный удар требует Уязвимости).
+            if item:
+                action = heros._selected_action(player, item)
+                enemies = [p for p in enemies if action
+                           and heros.action_allowed(player, action, p, game['round_number'])
+                           and not heros.mercenary_blocks_attack(player, p)]
+            return [random_choice(enemies)] if enemies else []
+    return enemies
+
+
 def _target(game, player, reply_id, *, support=False):
     turn = game.get('turn') or {}
-    if player['id'] != game['actor_id']:
-        actor = _hero(game, game['actor_id'])
-        return actor if reply_id in (None, player['id'], actor['id']) or support else None
-    if turn.get('target_id'):
-        target = _hero(game, turn['target_id'])
-        return target if reply_id in (None, player['id'], target['id']) or support else None
+    if _group_turn(game):
+        targets = _group_selection(game, player, reply_id, support=support)
+        return targets[0] if len(targets) == 1 else None
+    else:
+        if player['id'] != game['actor_id']:
+            actor = _hero(game, game['actor_id'])
+            return actor if reply_id in (None, player['id'], actor['id']) or support else None
+        if turn.get('target_id'):
+            target = _hero(game, turn['target_id'])
+            return target if reply_id in (None, player['id'], target['id']) or support else None
     enemies = _team(game, player, enemies=True, alive=True)
     target = next((p for p in enemies if p['id'] == reply_id), None)
     if not target and reply_id is not None and reply_id != player['id'] and not support:
@@ -1321,16 +1462,20 @@ def confirm_skill(call):
             answer(call.id, 'Навык больше недоступен.')
             return
         reply_id = pending.get('reply_id')
-        target = _target(game, player, reply_id, support=item['kind'] != 'attack')
-        if not target:
-            answer(call.id, 'Отправь навык ответом выбранному противнику.', show_alert=True)
+        if _group_turn(game):
+            targets = _group_selection(game, player, reply_id, support=item['kind'] != 'attack', item=item, commit=True)
+        else:
+            target = _target(game, player, reply_id, support=item['kind'] != 'attack')
+            targets = [target] if target else []
+        if not targets:
+            answer(call.id, 'Нет доступной цели. Отправь навык ответом подходящему противнику.' if _group_turn(game) else 'Отправь навык ответом выбранному противнику.', show_alert=True)
             return
-        if item['mode'] not in ('basic', 'defense', 'dodge') and heros.mercenary_blocks_attack(player, target):
+        if item['mode'] not in ('basic', 'defense', 'dodge') and all(heros.mercenary_blocks_attack(player, target) for target in targets):
             answer(call.id, heros.game_text('mercenary_bribable', templates=heros.synergy_property(player, 'TEXTS')), show_alert=True)
             return
         if item['kind'] == 'attack':
             action = heros._selected_action(player, item)
-            if not action or not heros.action_allowed(player, action, target, game['round_number']):
+            if not action or not any(heros.action_allowed(player, action, target, game['round_number']) for target in targets):
                 answer(call.id, 'Навык недоступен для этой цели.', show_alert=True)
                 return
         if item['mode'] == 'druid_life_tree':
@@ -1345,7 +1490,11 @@ def confirm_skill(call):
             if not heros.support_target_allowed(player, heros._selected_action(player, item), _hero(game, item['recipient'])):
                 answer(call.id, 'Молитва Трактирщика — только союзнику.' if item['mode'] == 'prayer' and heros.has_synergy(player, 'innkeeper') and item['recipient'] == uid else 'Магия света не может помочь носителю тьмы.', show_alert=True)
                 return
-        turn = game.get('turn') or {'target_id': target['id'], 'actions': {}, 'dice_messages': {}}
+        if _group_turn(game):
+            turn = game.get('turn') or {'targets': {}, 'actions': {}, 'dice_messages': {}}
+            turn['targets'][str(uid)] = targets[0]['id'] if len(targets) == 1 else [p['id'] for p in targets]
+        else:
+            turn = game.get('turn') or {'target_id': targets[0]['id'], 'actions': {}, 'dice_messages': {}}
         turn['actions'][str(uid)] = {**item, 'message_id': pending['message_id']}
         game['turn'] = turn
         if not save_session(game):
@@ -1364,9 +1513,13 @@ def confirm_skill(call):
         _publish_round(game)
 
 def _fight_dice(message, game, user):
-    if not _can_act(game, user.id):
+    grouped = _group_turn(game)
+    responding = grouped and str(user.id) in game['rolls']
+    if not responding and not _can_act(game, user.id):
         return
     player = _hero(game, user.id)
+    if not player or player['hp'] <= 0:
+        return
     current = game.get('message_id')
     reply = getattr(message, 'reply_to_message', None)
     if not current or not reply or not _same_place(reply, game) or message.message_id <= current or reply.message_id >= message.message_id:
@@ -1375,21 +1528,51 @@ def _fight_dice(message, game, user):
     own = turn.get('actions', {}).get(str(user.id))
     rp = _reply_player(message, game)
     valid_panel = reply.message_id in [current, *game.get('hp_messages', [])]
+    if responding:
+        if not _group_actions_ready(game):
+            return
+        pending = [(attacker, key) for attacker, target, key in _counter_rolls(game)
+                   if target == user.id and key not in game['rolls']]
+        if not pending:
+            return
+        selected = next((key for attacker, key in pending
+                         if (rp and rp['id'] == attacker) or reply.message_id == turn.get('dice_messages', {}).get(str(attacker))), None)
+        if selected is None and valid_panel and len(pending) == 1:
+            selected = pending[0][1]
+        if selected is None:
+            _send(game, 'Ответь защитным кубиком на сообщение атакующего противника.')
+            return
+        _save_roll(game, selected, message.dice.value)
+        return
     if not (valid_panel or rp or (own and reply.message_id == own.get('message_id')) or reply.message_id in turn.get('dice_messages', {}).values()):
         return
     reply_id = rp['id'] if rp else None
     if own and reply.message_id == own.get('message_id'):
         reply_id = None
-    target = _target(game, player, reply_id, support=bool(own and own['kind'] != 'attack'))
-    if target is None:
+    if grouped:
+        targets = _group_selection(game, player, reply_id, support=bool(own and own['kind'] != 'attack'), item=own, commit=True)
+    else:
+        target = _target(game, player, reply_id, support=bool(own and own['kind'] != 'attack'))
+        targets = [target] if target else []
+    if not targets:
         _send(game, 'Ответь кубиком на сообщение выбранного противника.')
         return
     if not own and not heros.skill_title('basic'):
         return
-    if turn and user.id == game['actor_id'] and target['id'] != turn['target_id']:
-        return
-    if not turn:
-        turn = {'target_id': target['id'], 'actions': {}, 'dice_messages': {}}
+    if grouped and own and own['kind'] == 'attack':
+        action = heros._selected_action(player, own)
+        if not action or not any(heros.action_allowed(player, action, p, game['round_number'])
+                                 and not heros.mercenary_blocks_attack(player, p) for p in targets):
+            _send(game, 'Навык недоступен для этой цели. Выбери другую допустимую цель.')
+            return
+    if grouped:
+        turn = turn or {'targets': {}, 'actions': {}, 'dice_messages': {}}
+        turn['targets'][str(user.id)] = targets[0]['id'] if len(targets) == 1 else [p['id'] for p in targets]
+    else:
+        if turn and user.id == game['actor_id'] and target['id'] != turn['target_id']:
+            return
+        if not turn:
+            turn = {'target_id': target['id'], 'actions': {}, 'dice_messages': {}}
     turn['dice_messages'][str(user.id)] = message.message_id
     game['turn'] = turn
     _save_roll(game, str(user.id), message.dice.value)
@@ -1466,26 +1649,107 @@ def _apply_support(game, player, item, won, roll, gap, report):
             heros.apply_class_support(action, recipient, gap, report, healer=player)
 
 def _resolve_fight(game):
+    light = _resource('wandering_light')
+    state = _fight_round_state(game, light)
+    turn = game['turn']
+    if _group_turn(game):
+        pending = [(p['id'], target) for p in game['players'] if p['hp'] > 0
+                   for target in _group_targets(game, p['id'])]
+        # Одно действие может иметь несколько целей; его бросок и оплата общие.
+        mass = {p['id']: {'remaining': len(_group_targets(game, p['id']))}
+                for p in game['players'] if len(_group_targets(game, p['id'])) > 1}
+        while pending:
+            uid, eid = random_choice(pending)
+            pending.remove((uid, eid))
+            pair = [_hero(game, uid), _hero(game, eid)]
+            mutual = (eid, uid) in pending
+            active = {uid, eid} if mutual else {uid}
+            if mutual:
+                pending.remove((eid, uid))
+            raw = {uid: game['rolls'][str(uid)],
+                   eid: game['rolls'][str(eid) if mutual else f'counter:{uid}:{eid}']}
+            for actor in active:
+                if actor not in state['acted']:
+                    state['acted'].append(actor)
+                if actor in mass:
+                    mass[actor]['remaining'] -= 1
+            state['step'] = state.get('step', 0) + 1
+            _resolve_comparison(game, pair, raw, active, light, state, completed=not pending, grouped=True, mass=mass)
+        game.pop('fight_round', None)
+        _advance_fight(game, _next_actor(game, 1), completed=True)
+        return
+
+    pair = [_hero(game, game['actor_id']), _hero(game, turn['target_id'])]
+    raw = {p['id']: game['rolls'][str(p['id'])] for p in pair}
+    _resolve_comparison(game, pair, raw, {p['id'] for p in pair}, light, state)
+
+
+def _finish_mass_action(game, player, shared, report):
+    """Эффекты самого действия — один раз после всех его сравнений."""
+    if shared['remaining'] or player['hp'] <= 0:
+        return
+    if not shared.get('attack_won') and 'failed_attack' in shared:
+        heros.kitsune_failed_attack(player, shared['failed_attack'], report, game['round_number'])
+    if 'support_best' in shared:
+        gap, item, roll = shared['support_best']
+        _apply_support(game, player, item, gap > 0, roll, gap, report)
+
+
+def _resolve_comparison(game, pair, raw, active, light, state, *, completed=False, grouped=False, mass=None):
+    mass = mass or {}
     for p in game['players']:
         p['_turn_hp_lost'] = 0
     number = game['round_number']
     turn = game['turn']
-    pair = [_hero(game, game['actor_id']), _hero(game, turn['target_id'])]
-    raw = {p['id']: game['rolls'][str(p['id'])] for p in pair}
     totals = {p['id']: heros.samurai_roll(p, raw[p['id']]) for p in pair}
-    light = _resource('wandering_light')
-    state = _fight_round_state(game, light)
     blocked_before = {p['id']: _blocked(p, number) for p in game['players']}
     records = {}
     skip_reports = {p['id']: {} for p in pair}
-    skipped = {p['id'] for p in pair if heros.intoxication_skip(game, p, skip_reports[p['id']])}
+    skipped = set()
     for p in pair:
         uid = p['id']
-        item = turn['actions'].get(str(uid), {'mode': 'basic', 'kind': 'attack', 'title': heros.option_name('Названия способностей', 'basic')})
-        heros.sync_intoxication(game, p)
-        forced = None if uid in skipped else heros.forced_action(p, game, number)
-        if forced:
-            item = {'mode': forced.key, 'kind': 'attack', 'title': heros.attack_marker(p, forced) + heros.action_title(heros.profile_keys(p)[1], forced, p)}
+        if uid not in active or p['hp'] <= 0:
+            continue
+        shared = mass.get(uid)
+        if shared is not None and 'skipped' in shared:
+            skip = shared['skipped']
+        else:
+            skip = heros.intoxication_skip(game, p, skip_reports[uid])
+            if shared is not None:
+                shared['skipped'] = skip
+        if skip:
+            skipped.add(uid)
+    if grouped and any(p['hp'] <= 0 for p in pair):
+        # Игра уже получила броски обоих; не выполняем атаки по павшим героям.
+        for p in pair:
+            uid = p['id']
+            item = turn['actions'].get(str(uid), {'mode': 'basic', 'kind': 'attack', 'title': heros.option_name('Названия способностей', 'basic')}) if uid in active else {'mode': 'counter', 'kind': 'counter', 'title': 'Противодействие'}
+            records[uid] = {'item': item, 'report': {}, 'result': 'герой пал' if p['hp'] <= 0 else 'противник пал'}
+            if uid in active and uid in mass:
+                _finish_mass_action(game, p, mass[uid], records[uid]['report'])
+        ctx = {'game': game, 'turn': {'number': number}, 'hits': [], 'paladin_absorptions': {}}
+        _record_fight_action(game, ctx, records, raw, totals, light, completed=completed, active=active)
+        return
+    for p in pair:
+        uid = p['id']
+        if uid not in active:
+            # Защитный бросок не расходует ману, не создаёт ещё одну атаку и не
+            # запускает эффекты собственного действия второй раз.
+            records[uid] = {'item': {'mode': 'counter', 'kind': 'counter', 'title': 'Противодействие'}, 'action': None,
+                            'report': {}, 'result': 'ничья', 'elemental_defense': False, 'intuition': False, 'natural_roll': raw[uid]}
+            continue
+        shared = mass.get(uid)
+        if shared is not None and 'selection' in shared:
+            item, selected = shared['selection']
+        else:
+            item = turn['actions'].get(str(uid), {'mode': 'basic', 'kind': 'attack', 'title': heros.option_name('Названия способностей', 'basic')})
+            heros.sync_intoxication(game, p)
+            forced = None if uid in skipped else heros.forced_action(p, game, number)
+            if forced:
+                item = {'mode': forced.key, 'kind': 'attack', 'title': heros.attack_marker(p, forced) + heros.action_title(heros.profile_keys(p)[1], forced, p)}
+            selected = heros._selected_action(p, item) if item['kind'] in ('attack', 'heal') else None
+            if shared is not None:
+                shared['selection'] = (item, selected)
         opponent = pair[1] if p is pair[0] else pair[0]
         bribable = item['mode'] not in ('basic', 'defense', 'dodge') and heros.mercenary_blocks_attack(p, opponent)
         intuition = item['mode'] == 'basic' and heros.synergy_property(p, 'BASIC_DEFENSE', False)
@@ -1493,33 +1757,46 @@ def _resolve_fight(game):
         intuition = intuition and p.get('mercenary_beast', 0) < 3
         if basic_defense or bribable:
             item = {'mode': 'defense', 'kind': 'support', 'title': heros.skill_title('mercenary_intuition') if intuition else 'Защита'}
-        action = heros._selected_action(p, item) if item['kind'] in ('attack', 'heal') else None
+        action = selected if item['kind'] in ('attack', 'heal') else None
         if action and item['mode'] == 'oni' and action.key == 'veil':
             item = {**item, 'mode': 'veil', 'title': heros.attack_marker(p, action) + heros.action_title('assassin', action, p)}
-        if (action is not None and (not heros.can_pay_action(p, action) or not heros.action_allowed(p, action, opponent, number))) or (action is None and item['kind'] in ('attack', 'heal') and item['mode'] != 'basic'):
+        if (action is not None and ((not (shared and shared.get('spent')) and not heros.can_pay_action(p, action)) or not heros.action_allowed(p, action, opponent, number))) or (action is None and item['kind'] in ('attack', 'heal') and item['mode'] != 'basic'):
             item = {'mode': 'defense', 'kind': 'support', 'title': 'Защита'}
             action = None
         if uid in skipped or (action and action.support and not heros.support_target_allowed(p, action, _hero(game, item.get('recipient', uid)))):
             item = {'mode': 'defense', 'kind': 'support', 'title': 'Защита'}
             action = None
             intuition = False
-        elemental_defense = heros.is_elemental(p) and p['mana'] == 0 and item['mode'] in ('basic', 'defense')
+        elemental_defense = heros.is_elemental(p) and (shared.get('elemental_empty', p['mana'] == 0) if shared is not None else p['mana'] == 0) and item['mode'] in ('basic', 'defense')
+        if shared is not None:
+            shared.setdefault('elemental_empty', p['mana'] == 0)
         if elemental_defense:
             item = {'mode': 'defense', 'kind': 'support', 'title': '💠 Защита'}
             action = None
         elif item['mode'] == 'basic' and heros.has_synergy(p, 'elemental', 'miner'):
             item = {**item, 'title': heros.attack_marker(p, action) + heros.action_title(heros.profile_keys(p)[1], action or heros.ATTACK, p)}
         report = skip_reports[uid]
-        if action is not None:
+        if action is not None and not (shared and shared.get('spent')):
             heros.spend_action(p, action, report, game=game, number=number)
+            if shared is not None:
+                shared['spent'] = True
         records[uid] = {'item': item, 'action': action, 'report': report, 'result': 'пропуск действия' if uid in skipped else 'ничья', 'elemental_defense': elemental_defense, 'intuition': intuition, 'natural_roll': raw[uid]}
-        if item['kind'] == 'support' and heros.special_action(game, p, item, raw[uid], records[uid]['report'], number):
-            records[uid]['item'] = {**item, '_special_handled': True}
+        if item['kind'] == 'support':
+            special_modes = shared.setdefault('special_modes', {}) if shared is not None else {}
+            mode = item['mode']
+            if mode not in special_modes:
+                special_modes[mode] = heros.special_action(game, p, item, raw[uid], records[uid]['report'], number)
+            if special_modes[mode]:
+                records[uid]['item'] = {**item, '_special_handled': True}
         if bribable:
             records[uid]['report']['mercenary_bribable'] = True
-        if item['mode'] == 'druid_life_tree':
+        if item['mode'] == 'druid_life_tree' and not (shared and shared.get('summoned')):
+            if shared is not None:
+                shared['summoned'] = True
             heros.apply_life_tree(game, p, _hero(game, item.get('recipient')), number, records[uid]['report'])
-        elif item['mode'] == 'kunoichi_shadow_clone':
+        elif item['mode'] == 'kunoichi_shadow_clone' and not (shared and shared.get('summoned')):
+            if shared is not None:
+                shared['summoned'] = True
             heros.summon_shadow_clone(p, number, raw[uid], records[uid]['report'])
         if elemental_defense:
             records[uid]['report']['elemental_defense'] = True
@@ -1541,7 +1818,7 @@ def _resolve_fight(game):
         uid, eid = p['id'], enemy['id']
         rec, other = records[uid], records[eid]
         action = heros.ATTACK if rec['intuition'] else rec['action']
-        if p['id'] not in skipped and other['item']['kind'] == 'attack' and not heros.non_damage_action(enemy, other['action']) and heros.try_parry(p, enemy, action, raw[uid], not heros.is_magical_attack(enemy, other['action']), rec['report'], number):
+        if p['id'] in active and p['id'] not in skipped and other['item']['kind'] == 'attack' and not heros.non_damage_action(enemy, other['action']) and heros.try_parry(p, enemy, action, raw[uid], not heros.is_magical_attack(enemy, other['action']), rec['report'], number):
             other['parried'] = True
             rec['parry_success'] = True
     for p, enemy in (pair, pair[::-1]):
@@ -1567,7 +1844,22 @@ def _resolve_fight(game):
             action = rec['action'] or heros.ATTACK
             gap = totals[wid] - totals[lid]
             magical = heros.is_magical_attack(winner, action)
-            base = heros.kitsune_attack_power(winner, action, heros.attack_power(action, gap, totals[wid]), number, rec['report'])
+            base = heros.attack_power(action, gap, totals[wid])
+            shared = mass.get(wid)
+            if shared is not None and heros.is_kitsune(winner):
+                if 'kitsune_before' in shared:
+                    # Метки израсходованы одной атакой; то же усиление действует
+                    # на остальные цели, а самоурон/лечение не повторяются.
+                    if action.key == 'blade':
+                        base = shared['kitsune_blade_power']
+                    else:
+                        base = heros.kitsune_attack_power(deepcopy(shared['kitsune_before']), action, base, number, {})
+                else:
+                    shared['kitsune_before'] = deepcopy(winner)
+                    base = heros.kitsune_attack_power(winner, action, base, number, rec['report'])
+                    shared['kitsune_blade_power'] = base
+            else:
+                base = heros.kitsune_attack_power(winner, action, base, number, rec['report'])
             damage = heros._hero_damage(winner, base, magical, opponent=loser, action=action)
             damage = heros.critical_damage(winner, damage, gap, rec['report'])
             rec['own_attack_power'] = damage
@@ -1662,22 +1954,42 @@ def _resolve_fight(game):
             rec['result'] = 'атака парирована противником'
         elif rec['item']['kind'] == 'attack' and not rec.get('parry_success'):
             rec['result'] = 'промах'
+        elif rec['item']['kind'] == 'counter':
+            rec['result'] = 'противодействие успешно'
+            other = records[lid]
+            if other['item']['kind'] == 'attack' and other['result'] == 'ничья':
+                other['result'] = 'атака отражена'
     for p, enemy in (pair, pair[::-1]):
         uid = p['id']
         rec = records[uid]
+        if uid not in active:
+            continue
         if not rec.get("parry_success"):
             heros.comparison_result(p, totals[uid] - totals[enemy['id']], rec['report'])
         heros.crystal_gain(p, rec['report'], lost=totals[uid] < totals[enemy['id']], defending=rec['elemental_defense'])
-        if rec['item']['kind'] == 'attack' and (totals[uid] <= totals[enemy['id']] or rec.get('dodged')):
-            heros.kitsune_failed_attack(p, rec['action'], rec['report'], number)
+        gap = totals[uid] - totals[enemy['id']]
+        shared = mass.get(uid)
+        if rec['item']['kind'] == 'attack':
+            failed = gap <= 0 or rec.get('dodged')
+            if shared is not None:
+                if failed:
+                    shared['failed_attack'] = rec['action']
+                else:
+                    shared['attack_won'] = True
+            elif failed:
+                heros.kitsune_failed_attack(p, rec['action'], rec['report'], number)
         if rec['item']['kind'] != 'attack' and p['hp'] > 0 and uid not in skipped:
-            gap = totals[uid] - totals[enemy['id']]
-            _apply_support(game, p, rec['item'], gap > 0, raw[uid], gap, rec['report'])
+            if shared is None:
+                _apply_support(game, p, rec['item'], gap > 0, raw[uid], gap, rec['report'])
+            elif 'support_best' not in shared or gap > shared['support_best'][0]:
+                shared['support_best'] = (gap, rec['item'], raw[uid])
             if rec['result'] == 'ничья' and gap:
-                rec['result'] = 'проверка пройдена' if gap > 0 else 'проверка проиграна' 
+                rec['result'] = 'проверка пройдена' if gap > 0 else 'проверка проиграна'
+        if shared is not None:
+            _finish_mass_action(game, p, shared, rec['report'])
     # Второй нож — отдельное попадание, не новое сравнение кубиков.
     for p, enemy in (pair, pair[::-1]):
-        if enemy['hp'] <= 0 or p['id'] in skipped:
+        if enemy['hp'] <= 0 or p['id'] not in active or p['id'] in skipped:
             continue
         uid, eid = p['id'], enemy['id']
         rec = records[uid]
@@ -1706,27 +2018,28 @@ def _resolve_fight(game):
             ctx.setdefault('neko_received', {}).setdefault(eid, []).extend(notes)
         heros.resolve_hidden_blades(ctx, p)
         heros.resolve_shadow_clones(ctx)
-    # Засчитываем инициативу только активному герою; выбранная цель по-прежнему отвечает.
+    if grouped:
+        for uid, rec in records.items():
+            if rec.get('elemental_defense') and uid not in state['elemental_defenders']:
+                state['elemental_defenders'].append(uid)
+        _record_fight_action(game, ctx, records, raw, totals, light, completed=completed, active=active)
+        return
+    # Совместимость с одиночными и старыми групповыми дуэлями.
     actor = pair[0]
     state['acted'].append(actor['id'])
     for uid, rec in records.items():
         if rec.get('elemental_defense') and uid not in state['elemental_defenders']:
             state['elemental_defenders'].append(uid)
-    # Внутри общего хода стороны чередуются.
     preferred = 3 - actor['side']
     next_actor = _next_actor(game, preferred) if state['group'] else None
-    
     alive = {p['side'] for p in game['players'] if p['hp'] > 0}
     completed = next_actor is None or len(alive) < 2
-    
     _record_fight_action(game, ctx, records, raw, totals, light, completed=completed)
-    
     if completed:
-        # Новый общий ход: случайная инициатива сторон.
         game.pop('fight_round', None)
-        next_actor = _next_actor(game, random_choice([1, 2]))
-    
+        next_actor = _next_actor(game, preferred)
     _advance_fight(game, next_actor, completed=completed)
+
 
 def _end_fight_turn(game, ctx, light, reports, effects_by_player):
     """Периодические эффекты и содержание эволюций — один раз за общий ход."""
@@ -1758,13 +2071,17 @@ def _end_fight_turn(game, ctx, light, reports, effects_by_player):
             heros.crystal_turn_end(p, report, blocked=blocked)
             heros.race_call(p, "exhaustion", p, report)
         heros.kitsune_turn_end(p, number, report, blocked=blocked)
-        heros.samurai_debt_tick(p, before['debt'], report, number=number)
     heros.combat_end(game, number, reports)
+    # Подготовка следующего хода: HP и Последний Они доступны до выбора навыка.
+    next_turn = len({p['side'] for p in game['players'] if p['hp'] > 0 or p.get('lionia_revive_turn', number+2) <= number+1}) == 2
+    for p in game['players']:
+        heros.samurai_debt_tick(p, state['before'][str(p['id'])]['debt'], reports[p['id']], next_turn=next_turn)
 
-def _record_fight_action(game, ctx, records, raw, totals, light, *, completed, end_only=False):
+
+def _record_fight_action(game, ctx, records, raw, totals, light, *, completed, end_only=False, active=None):
     number = game['round_number']
     state = game['fight_round']
-    lines, brief = [], []
+    lines, brief, summary = [], [], []
     reports = {p['id']: records.get(p['id'], {}).get('report', {}) for p in game['players']}
     effects_by_player = {p['id']: [] for p in game['players']}
     # События конкретного сравнения не откладываем до конца общего хода.
@@ -1787,6 +2104,9 @@ def _record_fight_action(game, ctx, records, raw, totals, light, *, completed, e
             entry = f'{heros.player_label(p)}: 🎲 {roll} | {escape(rec["item"]["title"])} / {rec["result"]}'
             lines.append(entry)
             brief.append(entry)
+            if active is not None and uid in active:
+                opponent = next((q for q in game['players'] if q['id'] != uid and q['id'] in records), None)
+                summary.append(entry + (f' (против {heros.player_label(opponent)})' if opponent else ''))
         else:
             lines.append(heros.player_label(p))
         hp_lost = p.pop('_turn_hp_lost', 0)
@@ -1822,7 +2142,9 @@ def _record_fight_action(game, ctx, records, raw, totals, light, *, completed, e
     else:
         item = {'number': number, 'lines': lines, 'brief': brief}
         if state['group']:
-            item['step'] = len(state['acted'])
+            item['step'] = state.get('step', len(state['acted']))
+        if active is not None:
+            item['group_summary'] = summary
     game['round_history'].append(item)
     _prune_kindred_offers(game)
     if completed == number:

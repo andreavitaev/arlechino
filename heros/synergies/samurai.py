@@ -43,30 +43,30 @@ def samurai_oni_ready(player):
 def samurai_roll(player, roll):
     return roll + int(h.is_samurai(player) and player["hp"] == 1)
 
-def samurai_debt_tick(player, before, report, number=None):
-    # Самоурон начинается со следующего общего хода
-    # после первого достижения максимального Долга жизни.
+def samurai_debt_tick(player, before, report, number=None, *, next_turn=None):
     current = samurai_debt(player)
-
-    if number is None:
-        if player["hp"] > 1 and before == current == SAMURAI_DEBT_MAX:
-            loss = min(5, player["hp"] - 1)
-            h.lose_hp(player, loss)
-            report["samurai_debt_damage"] = loss
+    if next_turn is not None:
+        # В дуэли самоурон следующего хода происходит до выбора действия.
+        drain = next_turn and current == SAMURAI_DEBT_MAX
+    elif number is None:
+        # В битве с персонажем сохраняем прежнюю семантику конца хода.
+        drain = before == current == SAMURAI_DEBT_MAX
     elif current < SAMURAI_DEBT_MAX:
         player.pop("samurai_debt_full_turn", None)
+        drain = False
     else:
         full_turn = player.get("samurai_debt_full_turn")
-
         if full_turn is None:
             player["samurai_debt_full_turn"] = number
-        elif number > full_turn and player["hp"] > 1:
-            loss = min(5, player["hp"] - 1)
-            h.lose_hp(player, loss)
-            report["samurai_debt_damage"] = loss
+        drain = full_turn is not None and number > full_turn
 
+    if drain and player["hp"] > 1:
+        loss = min(5, player["hp"] - 1)
+        h.lose_hp(player, loss)
+        report["samurai_debt_damage"] = loss
     if h.is_samurai(player) and current != before:
         report["samurai_debt_change"] = current - before
+
 
 def apply_samurai_bleed(player, recipient, number, report):
     if not h.is_samurai(player) or recipient["hp"] <= 0:
